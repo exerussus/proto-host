@@ -1,0 +1,6 @@
+{
+  "id": "echo",
+  "name": "Эхо",
+  "cmd": "Echo",
+  "memoryMb": 192
+}

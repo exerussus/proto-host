@@ -1,0 +1,17 @@
+<Project>
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <Version>0.1.0</Version>
+    <Authors>Exerussus</Authors>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- Уязвимость движка SQLite (исправлена в SQLite 3.50.2) срабатывает только на SQL, который пишет атакующий.
+         Модули выполняют только свои параметризованные запросы. Исправленной сборки SQLitePCLRaw 2.x нет;
+         убрать подавление, когда Microsoft.Data.Sqlite перейдёт на исправленный движок. -->
+    <NuGetAuditSuppress Include="https://github.com/advisories/GHSA-2m69-gcr7-jv3q" />
+  </ItemGroup>
+</Project>

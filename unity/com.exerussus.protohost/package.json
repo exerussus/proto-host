@@ -1,0 +1,8 @@
+{
+  "name": "com.exerussus.protohost",
+  "version": "0.1.0",
+  "displayName": "ProtoHost Client",
+  "description": "Клиент proto-host: вход, ключ-значение и запросы к модулям. Play, десктоп, WebGL.",
+  "unity": "6000.0",
+  "author": { "name": "Exerussus" }
+}
