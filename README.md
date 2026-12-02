@@ -16,6 +16,7 @@
 | `src/Ph` | утилита `ph` — управление с ПК и на сервере |
 | `src/ProtoHost.Module.Sdk` | заготовка модуля: вход, SQLite, ключ-значение |
 | `src/ProtoHost.Contracts` | общие типы хоста и `ph` |
+| `modules/Tables` | готовый модуль «таблицы» для конфигов и контента |
 | `samples/Echo` | минимальный модуль для проверки |
 | `unity/com.exerussus.protohost` | клиент для Unity |
 | `deploy/install.sh` | установка на сервер |
@@ -63,6 +64,23 @@ ph self-update out\linux     обновить сам хост после release
 
 Что получает модуль от хоста (переменные окружения): `PROTO_MODULE`, `PROTO_PORT`, `PROTO_DATA` (папка данных,
 переживает выкатки и попадает в бэкапы), `PROTO_URL` (публичный адрес), плюс секреты из `ph secret`.
+
+## Модуль «таблицы»
+
+Именованные таблицы: первая строка — заголовки, первая колонка — ID строки. Читаются целиком текстом TSV,
+меняются точечными командами (строка, ячейки по именам колонок, колонки) или заливкой целиком.
+
+```
+modules\Tables\publish.cmd deploy mygame     сборка и выкатка под id mygame (id в module.json не задан)
+ph secret mygame EDITOR_TOKEN=<случайная строка>   токен на запись
+```
+
+| Запрос | Что делает |
+|---|---|
+| `GET /m/mygame/tables?sheet=Items` или `/tables/Items` | таблица текстом TSV (без входа) |
+| `GET /m/mygame/tables` | список таблиц |
+| `POST /m/mygame/tables` | JSON `{token, sheet, id, row}` — вставить/заменить строку; `action`: `delete`, `upsertNamed` (`columns`, `values`), `renameColumn` (`from`, `to`), `deleteColumn` (`from`) |
+| `PUT /m/mygame/tables/Items` | заменить таблицу целиком телом TSV, заголовок `Authorization: Bearer <токен>` |
 
 ## Unity
 

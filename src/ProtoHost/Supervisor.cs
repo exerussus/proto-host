@@ -97,8 +97,7 @@ public sealed class Supervisor(HostPaths paths, HostConfig config, ProxyRoutes r
             catch (InvalidDataException) { throw new HostException("это не zip-архив"); }
             catch (IOException e) { throw new HostException("архив не распаковался: " + e.Message); }
 
-            ModuleManifest manifest = ManifestReader.Read(upload);
-            if (manifest.Id != id) throw new HostException($"в module.json id «{manifest.Id}», а выкатывается «{id}»");
+            ManifestReader.Read(upload, id);
 
             await _gate.WaitAsync(token);
             try

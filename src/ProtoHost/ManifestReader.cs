@@ -5,7 +5,11 @@ namespace ProtoHost;
 
 public static class ManifestReader
 {
-    public static ModuleManifest Read(string dir)
+    /// <summary>
+    /// Прочитать и проверить module.json. Пустой id в манифесте — модуль универсальный, id берётся из выкатки
+    /// (<paramref name="moduleId"/>); заданный id обязан с ней совпадать.
+    /// </summary>
+    public static ModuleManifest Read(string dir, string moduleId)
     {
         string file = Path.Combine(dir, ModuleManifest.FileName);
         if (!File.Exists(file)) throw new HostException("в папке модуля нет module.json");
@@ -15,7 +19,9 @@ public static class ManifestReader
         catch (JsonException e) { throw new HostException("module.json: " + e.Message); }
 
         if (m is null) throw new HostException("module.json пуст");
-        if (!ModuleIds.IsValid(m.Id)) throw new HostException("module.json: " + ModuleIds.Rule);
+        if (string.IsNullOrEmpty(m.Id)) m.Id = moduleId;
+        else if (!ModuleIds.IsValid(m.Id)) throw new HostException("module.json: " + ModuleIds.Rule);
+        else if (m.Id != moduleId) throw new HostException($"в module.json id «{m.Id}», а выкатывается «{moduleId}»");
         if (string.IsNullOrWhiteSpace(m.Cmd)) throw new HostException("module.json: не задан cmd");
 
         string exe = ResolveInside(dir, m.Cmd) ?? throw new HostException("module.json: cmd указывает за пределы папки модуля");

@@ -36,6 +36,7 @@ public static class ProtoModule
         builder.Services.AddSingleton<ProtoDb>();
         builder.Services.AddSingleton<PlayerTokens>();
         builder.Services.AddSingleton<KvStore>();
+        builder.Services.AddSingleton<TableStore>();
         builder.Services.AddCors(cors => cors.AddDefaultPolicy(policy => policy.AllowAnyOrigin().AllowAnyHeader().AllowAnyMethod()));
         return builder;
     }

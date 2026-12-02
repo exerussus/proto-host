@@ -39,7 +39,7 @@ public sealed class ModuleRunner
         _status = State.Current == 0 ? ModuleStates.NoRelease : ModuleStates.Off;
         if (State.Current > 0)
         {
-            try { Manifest = ManifestReader.Read(paths.Release(id, State.Current)); }
+            try { Manifest = ManifestReader.Read(paths.Release(id, State.Current), id); }
             catch (HostException e) { _lastError = e.Message; }
         }
     }
@@ -148,7 +148,7 @@ public sealed class ModuleRunner
 
         string dir = _paths.Release(Id, State.Current);
         ModuleManifest manifest;
-        try { manifest = ManifestReader.Read(dir); }
+        try { manifest = ManifestReader.Read(dir, Id); }
         catch (HostException e)
         {
             lock (_sync) { _status = ModuleStates.Crashed; _lastError = e.Message; }

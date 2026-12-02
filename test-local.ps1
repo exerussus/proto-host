@@ -16,6 +16,10 @@ Step 'Сборка'
 dotnet publish src\ProtoHost\ProtoHost.csproj -c Release -r win-x64 --self-contained -o "$root\host" | Out-Null
 dotnet publish src\Ph\Ph.csproj -c Release -r win-x64 --self-contained -o "$root\host" | Out-Null
 dotnet publish samples\Echo\Echo.csproj -c Release -r win-x64 --self-contained -o "$root\echo" | Out-Null
+dotnet publish modules\Tables\Tables.csproj -c Release -r win-x64 --self-contained -o "$root\tables" | Out-Null
+$tm = Get-Content "$root\tables\module.json" -Raw | ConvertFrom-Json
+$tm.cmd = 'Tables.exe'
+$tm | ConvertTo-Json | Set-Content "$root\tables\module.json" -Encoding UTF8
 $manifest = Get-Content "$root\echo\module.json" -Raw | ConvertFrom-Json
 $manifest.cmd = 'Echo.exe'
 $manifest | ConvertTo-Json | Set-Content "$root\echo\module.json" -Encoding UTF8
@@ -55,6 +59,22 @@ try {
     try { Invoke-RestMethod "$base/echo" -Method Post -Body ([Text.Encoding]::UTF8.GetBytes('без входа')) | Out-Null; throw 'без токена пустило' }
     catch { if ($_.Exception.Response.StatusCode.value__ -ne 401) { throw } ; 'без токена: 401 — верно' }
 
+    Step 'Модуль таблиц (универсальный, выкатывается как tbl)'
+    & $ph deploy tbl "$root\tables"
+    & $ph secret tbl EDITOR_TOKEN=test-token
+    Start-Sleep -Seconds 2
+    $t = 'http://127.0.0.1:5080/m/tbl'
+    $utf8 = [Text.Encoding]::UTF8
+    $put = Invoke-RestMethod "$t/tables/Items" -Method Put -Headers @{ Authorization = 'Bearer test-token' } -Body $utf8.GetBytes("id`tprice`tnote`nsword`t10`tпервый предмет`n")
+    "PUT: строк $($put.rows), колонок $($put.columns)"
+    $cmd = '{"token":"test-token","sheet":"Items","id":"shield","action":"upsertNamed","columns":["price","weight"],"values":["5","7"]}'
+    "upsertNamed: ok=$((Invoke-RestMethod "$t/tables" -Method Post -ContentType 'text/plain' -Body $utf8.GetBytes($cmd)).ok)"
+    $bad = Invoke-RestMethod "$t/tables" -Method Post -ContentType 'text/plain' -Body $utf8.GetBytes('{"token":"wrong","sheet":"Items","id":"x","row":["x"]}')
+    if ($bad.ok) { throw 'запись с неверным токеном прошла' } else { "неверный токен: отказ ($($bad.error)) — верно" }
+    $tsv = (New-Object Net.WebClient -Property @{ Encoding = $utf8 }).DownloadString("$t/tables?sheet=Items")
+    "TSV:`n$tsv"
+    if ($tsv -notmatch "shield\t5\t\t7") { throw 'TSV не совпал с ожидаемым' }
+
     Step 'Повторная выкатка, откат, выключение'
     & $ph deploy echo "$root\echo"
     & $ph rollback echo
@@ -68,6 +88,6 @@ try {
 }
 finally {
     Stop-Process -Id $host_.Id -Force -ErrorAction SilentlyContinue
-    Get-Process Echo -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$root*" } | Stop-Process -Force
+    Get-Process Echo, Tables -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$root*" } | Stop-Process -Force
     Write-Host "логи хоста: $root\host.out.log, $root\host.err.log"
 }

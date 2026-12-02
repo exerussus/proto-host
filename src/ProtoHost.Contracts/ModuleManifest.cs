@@ -5,7 +5,10 @@ public sealed class ModuleManifest
 {
     public const string FileName = "module.json";
 
-    /// <summary>Совпадает с id в ph deploy: латиница в нижнем регистре, цифры, дефис.</summary>
+    /// <summary>
+    /// Совпадает с id в ph deploy: латиница в нижнем регистре, цифры, дефис. Пусто — модуль универсальный:
+    /// один и тот же можно выкатить под разными id (у каждого свои данные и секреты).
+    /// </summary>
     public string Id { get; set; } = "";
 
     public string Name { get; set; } = "";
