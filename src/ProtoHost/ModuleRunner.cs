@@ -81,6 +81,8 @@ public sealed class ModuleRunner
                 LastError = _lastError,
                 StartedAt = _startedAt,
                 Url = _config.ModuleUrl(Id) + "/",
+                Domains = State.Domains.ToArray(),
+                DomainUrls = State.Domains.Select(_config.DomainUrl).ToArray(),
             };
         }
     }

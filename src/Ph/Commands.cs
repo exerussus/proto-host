@@ -17,6 +17,9 @@ public static class Commands
           ph logs <id> [строк]           последние строки лога (по умолчанию 200)
           ph secret <id>                 имена секретов модуля
           ph secret <id> ИМЯ=значение…   задать секреты (ИМЯ= — удалить); модуль перезапустится
+          ph domain <id>                 свои домены модуля
+          ph domain <id> <домен>         отдать модулю свой домен: https://<домен>:<порт хоста>/ (нужна A-запись на сервер)
+          ph domain <id> --remove <домен>  снять домен
           ph backup <id> [файл.zip]      скачать данные модуля
           ph remove <id>                 удалить модуль (папка уходит в корзину на сервере)
           ph self-update <папка|zip>     обновить сам хост (сборка linux-x64)
@@ -64,6 +67,10 @@ public static class Commands
             case "secret":
                 Need(args, 2, "ph secret <id> [ИМЯ=значение…]");
                 return await Secrets(api, args);
+
+            case "domain":
+                Need(args, 2, "ph domain <id> [<домен> | --remove <домен>]");
+                return await Domain(api, args);
 
             case "backup":
                 Need(args, 2, "ph backup <id> [файл.zip]");
@@ -172,6 +179,33 @@ public static class Commands
         return 0;
     }
 
+    private static async Task<int> Domain(Api api, string[] args)
+    {
+        string id = Id(args[1]);
+        HostStatus status = await api.Get<HostStatus>("admin/status");
+        ModuleStatus module = status.Modules.FirstOrDefault(m => m.Id == id) ?? throw new PhException($"модуля {id} нет");
+        if (args.Length == 2)
+        {
+            Console.WriteLine(module.Domains.Length == 0 ? "своих доменов нет" : string.Join('\n', module.DomainUrls));
+            return 0;
+        }
+
+        bool remove = args[2] == "--remove";
+        Need(args, remove ? 4 : 3, "ph domain <id> [<домен> | --remove <домен>]");
+        string domain = ModuleDomains.Normalize(remove ? args[3] : args[2]) ?? throw new PhException(ModuleDomains.Rule);
+        var domains = module.Domains.ToList();
+        if (remove)
+        {
+            if (!domains.Remove(domain)) throw new PhException($"у модуля {id} нет домена {domain}");
+        }
+        else if (!domains.Contains(domain)) domains.Add(domain);
+
+        ModuleStatus result = await api.Put<ModuleStatus>($"admin/modules/{id}/domains", domains);
+        PrintModule(result);
+        if (!remove) Console.WriteLine("сертификат выпускается при первом заходе на домен (несколько секунд); A-запись домена должна указывать на сервер");
+        return 0;
+    }
+
     // -- вывод -----------------------------------------------------------
 
     private static void PrintStatus(HostStatus s)
@@ -191,6 +225,7 @@ public static class Commands
         string line = $"{m.Id,-16} {(m.Enabled ? "вкл " : "выкл")}  {StateName(m.State),-14} выпуск {m.Release,-3} {memory,-12} перезапусков {m.Restarts}";
         Console.WriteLine(line);
         Console.WriteLine($"{"",-16} {m.Url}");
+        foreach (string url in m.DomainUrls) Console.WriteLine($"{"",-16} {url}");
         if (!string.IsNullOrEmpty(m.LastError) && m.State != ModuleStates.Running) Console.WriteLine($"{"",-16} последняя ошибка: {m.LastError}");
     }
 

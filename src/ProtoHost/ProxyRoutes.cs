@@ -2,7 +2,10 @@ using Yarp.ReverseProxy.Configuration;
 
 namespace ProtoHost;
 
-/// <summary>Маршруты /m/&lt;id&gt;/… → 127.0.0.1:&lt;порт модуля&gt; для включённых модулей (префикс срезается).</summary>
+/// <summary>
+/// Маршруты включённых модулей → 127.0.0.1:&lt;порт модуля&gt;: /m/&lt;id&gt;/… (префикс срезается) и свои домены модуля —
+/// весь запрос на домен как есть. Маршрут домена раньше остальных (Order −1): на чужом домене не видны ни /admin, ни /m/.
+/// </summary>
 public sealed class ProxyRoutes(InMemoryConfigProvider provider)
 {
     public void Update(IEnumerable<ModuleRunner> modules)
@@ -20,6 +23,14 @@ public sealed class ProxyRoutes(InMemoryConfigProvider provider)
                 Match = new RouteMatch { Path = prefix + "/{**rest}" },
                 Transforms = new[] { new Dictionary<string, string> { ["PathRemovePrefix"] = prefix } },
             });
+            if (m.State.Domains.Count > 0)
+                routes.Add(new RouteConfig
+                {
+                    RouteId = "domain-" + m.Id,
+                    ClusterId = "cluster-" + m.Id,
+                    Order = -1,
+                    Match = new RouteMatch { Hosts = m.State.Domains.ToArray(), Path = "/{**rest}" },
+                });
             clusters.Add(new ClusterConfig
             {
                 ClusterId = "cluster-" + m.Id,

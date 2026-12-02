@@ -25,6 +25,9 @@ public sealed class ModuleStatus
     public string? LastError { get; set; }
     public DateTimeOffset? StartedAt { get; set; }
     public string Url { get; set; } = "";
+    /// <summary>Свои домены модуля (ph domain) и адреса по ним.</summary>
+    public string[] Domains { get; set; } = [];
+    public string[] DomainUrls { get; set; } = [];
 }
 
 public sealed class HostStatus

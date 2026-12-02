@@ -80,13 +80,24 @@ if [ ! -x /usr/local/bin/caddy ] || [ "${PROTOHOST_UPDATE_CADDY:-0}" = 1 ]; then
 fi
 /usr/local/bin/caddy version
 
+# свои домены модулей (ph domain): сертификат выпускается при первом заходе, если хост подтвердит, что домен его
 cat > /etc/caddy/Caddyfile <<CADDY
 {
 	http_port 80
 	https_port $PUBLIC_PORT
+	on_demand_tls {
+		ask http://127.0.0.1:5080/internal/tls-ask
+	}
 }
 
 $DOMAIN {
+	reverse_proxy 127.0.0.1:5080
+}
+
+https:// {
+	tls {
+		on_demand
+	}
 	reverse_proxy 127.0.0.1:5080
 }
 CADDY

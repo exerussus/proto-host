@@ -69,6 +69,8 @@ StaticServer.Use(app);
 
 app.MapGet("/", (HostConfig c) => Results.Text($"proto-host · {c.PublicUrl}", "text/plain; charset=utf-8"));
 app.MapGet("/healthz", () => Results.Text("ok"));
+// Caddy спрашивает перед выпуском сертификата по запросу (on_demand_tls): 200 — домен наш, иначе — нет
+app.MapGet("/internal/tls-ask", (string? domain, Supervisor s) => s.IsKnownDomain(domain) ? Results.Ok() : Results.NotFound());
 AdminApi.Map(app);
 app.MapReverseProxy();
 

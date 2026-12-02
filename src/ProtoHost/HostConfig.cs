@@ -18,6 +18,9 @@ public sealed class HostConfig
     public string PublicUrl => PublicPort == 443 ? $"https://{Domain}" : $"https://{Domain}:{PublicPort}";
 
     public string ModuleUrl(string id) => $"{PublicUrl}/m/{id}";
+
+    /// <summary>Адрес модуля по своему домену: тот же публичный порт, что у хоста.</summary>
+    public string DomainUrl(string domain) => PublicPort == 443 ? $"https://{domain}/" : $"https://{domain}:{PublicPort}/";
 }
 
 public static class AdminKey

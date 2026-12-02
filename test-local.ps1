@@ -12,6 +12,18 @@ $env:PH_CONFIG = Join-Path $root 'ph.json'   # ph login пишет сюда, а 
 
 function Step($text) { Write-Host "`n== $text" -ForegroundColor Cyan }
 
+# GET с подменой заголовка Host (Invoke-WebRequest в Windows PowerShell его не задаёт)
+function Get-WithHost($url, $hostName) {
+    $req = [Net.HttpWebRequest]::Create($url)
+    $req.Host = $hostName
+    $resp = $req.GetResponse()
+    try { (New-Object IO.StreamReader($resp.GetResponseStream(), [Text.Encoding]::UTF8)).ReadToEnd() } finally { $resp.Close() }
+}
+
+function Get-Status($url) {
+    try { (Invoke-WebRequest $url -UseBasicParsing).StatusCode } catch { $_.Exception.Response.StatusCode.value__ }
+}
+
 Step 'Сборка'
 dotnet publish src\ProtoHost\ProtoHost.csproj -c Release -r win-x64 --self-contained -o "$root\host" | Out-Null
 dotnet publish src\Ph\Ph.csproj -c Release -r win-x64 --self-contained -o "$root\host" | Out-Null
@@ -58,6 +70,20 @@ try {
     "kv: $(Invoke-RestMethod "$base/kv/me/save" -Headers $auth)"
     try { Invoke-RestMethod "$base/echo" -Method Post -Body ([Text.Encoding]::UTF8.GetBytes('без входа')) | Out-Null; throw 'без токена пустило' }
     catch { if ($_.Exception.Response.StatusCode.value__ -ne 401) { throw } ; 'без токена: 401 — верно' }
+
+    Step 'Свой домен модуля'
+    & $ph domain echo echo.example.test
+    & $ph domain echo
+    $direct = (New-Object Net.WebClient -Property @{ Encoding = [Text.Encoding]::UTF8 }).DownloadString("$base/")
+    $viaDomain = Get-WithHost 'http://127.0.0.1:5080/' 'echo.example.test'
+    if ($viaDomain -ne $direct) { throw "по домену ответил не модуль: $viaDomain" } else { "по домену: $viaDomain — верно" }
+    $ask = 'http://127.0.0.1:5080/internal/tls-ask?domain='
+    if ((Get-Status "${ask}echo.example.test") -ne 200) { throw 'сертификат для домена модуля не разрешён' }
+    if ((Get-Status "${ask}other.example.test") -ne 404) { throw 'сертификат для чужого домена разрешён' }
+    'сертификат: свой домен — да, чужой — нет'
+    & $ph domain echo --remove echo.example.test
+    if ((Get-Status "${ask}echo.example.test") -ne 404) { throw 'снятый домен всё ещё разрешён' }
+    'домен снят'
 
     Step 'Модуль таблиц (универсальный, выкатывается как tbl)'
     & $ph deploy tbl "$root\tables"

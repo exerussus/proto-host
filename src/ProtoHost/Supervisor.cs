@@ -200,6 +200,49 @@ public sealed class Supervisor(HostPaths paths, HostConfig config, ProxyRoutes r
         finally { _gate.Release(); }
     }
 
+    // -- свои домены -----------------------------------------------------
+
+    /// <summary>Заменить список доменов модуля. Домен — только у одного модуля и не адрес самого хоста.</summary>
+    public async Task<ModuleStatus> SetDomainsAsync(string id, string[] domains)
+    {
+        await _gate.WaitAsync();
+        try
+        {
+            ModuleRunner m = Get(id);
+            var list = new List<string>();
+            foreach (string raw in domains ?? [])
+            {
+                string d = ModuleDomains.Normalize(raw) ?? throw new HostException($"«{raw}»: {ModuleDomains.Rule}");
+                if (d == config.Domain) throw new HostException($"{d} — адрес самого хоста");
+                ModuleRunner? owner = Snapshot().FirstOrDefault(o => o.Id != id && o.State.Domains.Contains(d));
+                if (owner is not null) throw new HostException($"{d} уже у модуля {owner.Id}");
+                if (!list.Contains(d)) list.Add(d);
+            }
+            list.Sort(StringComparer.Ordinal);
+            m.State.Domains = list;
+            m.SaveState();
+            m.Log.Write("host", list.Count == 0 ? "свои домены сняты" : "свои домены: " + string.Join(", ", list));
+            UpdateRoutes();
+            return m.Status();
+        }
+        finally { _gate.Release(); }
+    }
+
+    /// <summary>Домен принадлежит хосту или одному из модулей — для выпуска сертификата по запросу (Caddy on_demand).</summary>
+    public bool IsKnownDomain(string? host)
+    {
+        string? d = ModuleDomains.Normalize(host);
+        if (d is null) return false;
+        return d == config.Domain || Snapshot().Any(m => m.State.Domains.Contains(d));
+    }
+
+    /// <summary>Запрос пришёл на свой домен модуля (не на адрес хоста).</summary>
+    public bool IsModuleDomain(string? host)
+    {
+        string? d = ModuleDomains.Normalize(host);
+        return d is not null && d != config.Domain && Snapshot().Any(m => m.State.Domains.Contains(d));
+    }
+
     // -- секреты ---------------------------------------------------------
 
     public string[] SecretNames(string id)

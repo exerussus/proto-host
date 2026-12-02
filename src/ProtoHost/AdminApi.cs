@@ -40,6 +40,9 @@ public static class AdminApi
         admin.MapGet("/modules/{id}/logs", (string id, int? lines, Supervisor s)
             => Results.Text(s.Get(id).Log.Tail(lines ?? 200), "text/plain; charset=utf-8"));
 
+        admin.MapPut("/modules/{id}/domains", async (string id, string[] domains, Supervisor s)
+            => Results.Json(await s.SetDomainsAsync(id, domains), JsonDefaults.Options));
+
         admin.MapGet("/modules/{id}/secrets", (string id, Supervisor s) => Results.Json(s.SecretNames(id), JsonDefaults.Options));
 
         admin.MapPut("/modules/{id}/secrets", async (string id, Dictionary<string, string> changes, Supervisor s)

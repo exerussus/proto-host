@@ -25,7 +25,8 @@ public static class StaticServer
         app.Use(async (http, next) =>
         {
             string? path = http.Request.Path.Value;
-            if (path is null || !path.StartsWith("/m/", StringComparison.Ordinal) || !(HttpMethods.IsGet(http.Request.Method) || HttpMethods.IsHead(http.Request.Method)))
+            if (path is null || !path.StartsWith("/m/", StringComparison.Ordinal) || !(HttpMethods.IsGet(http.Request.Method) || HttpMethods.IsHead(http.Request.Method))
+                || http.RequestServices.GetRequiredService<Supervisor>().IsModuleDomain(http.Request.Host.Host))
             {
                 await next();
                 return;
