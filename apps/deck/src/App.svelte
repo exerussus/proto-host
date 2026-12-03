@@ -219,6 +219,32 @@
     if (t.server === current) refresh(t.server);
   }
 
+  // раздел панели свёрнут: ключ — имя раздела, общий для всех серверов
+  const folded = (key) => !!settings.folded?.[key];
+  function fold(key) {
+    updateSettings({ folded: { ...settings.folded, [key]: !folded(key) } });
+  }
+
+  // разделитель панели и терминала: ширина панели — в настройках
+  function drag(e) {
+    e.preventDefault();
+    const start = e.clientX;
+    const from = settings.asideWidth;
+    const move = (ev) => {
+      const w = Math.round(Math.min(Math.max(from + ev.clientX - start, 240), window.innerWidth - 320));
+      settings = { ...settings, asideWidth: w };
+    };
+    const up = () => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+      document.body.classList.remove('dragging');
+      api.saveSettings(settings);
+    };
+    document.body.classList.add('dragging');
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
+  }
+
   function updateSettings(patch) {
     settings = { ...settings, ...patch };
     api.saveSettings(settings);
@@ -285,7 +311,7 @@
     </div>
   </header>
 
-  <main>
+  <main style:grid-template-columns="{settings.asideWidth}px 6px 1fr">
     <aside>
       {#if server}
         <section class="head">
@@ -297,21 +323,24 @@
 
         {#each groups as [set, list] (set)}
           <section>
-            <h3>{set}</h3>
-            <div class="buttons">
-              {#each list as a (a.id)}
-                <button class={a.level} onclick={() => press(a)}>{a.title}</button>
-              {/each}
-            </div>
+            <h3><button class="fold" onclick={() => fold(set)}><span class="caret" class:shut={folded(set)}>▾</span>{set}</button></h3>
+            {#if !folded(set)}
+              <div class="buttons">
+                {#each list as a (a.id)}
+                  <button class={a.level} onclick={() => press(a)}>{a.title}</button>
+                {/each}
+              </div>
+            {/if}
           </section>
         {/each}
 
         {#if hasHost}
           <section>
             <h3>
-              модули
+              <button class="fold" onclick={() => fold('модули')}><span class="caret" class:shut={folded('модули')}>▾</span>модули</button>
               <button class="mini" onclick={() => refresh()} disabled={modules[current]?.loading}>↻</button>
             </h3>
+            {#if !folded('модули')}
             <input class="filter" placeholder="фильтр" bind:value={filter} />
             {#if modules[current]?.error}<div class="err">{modules[current].error}</div>{/if}
             <table>
@@ -340,14 +369,15 @@
                 {/each}
               </tbody>
             </table>
+            {/if}
           </section>
 
           {#if (sites[current] ?? []).length}
             <section>
-              <h3>сайты</h3>
-              {#each sites[current] as s (s.id)}
+              <h3><button class="fold" onclick={() => fold('сайты')}><span class="caret" class:shut={folded('сайты')}>▾</span>сайты</button></h3>
+              {#each folded('сайты') ? [] : sites[current] as s (s.id)}
                 <div class="site">
-                  <span>{s.id}</span>
+                  <span>{s.id}{#if s.domains?.length}<span class="muted dom">{s.domains[0]}</span>{/if}</span>
                   <span class="muted">релиз {s.release}</span>
                   <button class="mini" onclick={() => siteRollback(s.id)} disabled={s.releases.length < 2}>откат</button>
                 </div>
@@ -357,12 +387,14 @@
         {/if}
 
         <section>
-          <h3>рецепты</h3>
-          <div class="buttons">
-            {#each deck.recipes as r (r.id)}
-              <button class={r.level} onclick={() => runRecipe(r)}>{r.title}</button>
-            {/each}
-          </div>
+          <h3><button class="fold" onclick={() => fold('рецепты')}><span class="caret" class:shut={folded('рецепты')}>▾</span>рецепты</button></h3>
+          {#if !folded('рецепты')}
+            <div class="buttons">
+              {#each deck.recipes as r (r.id)}
+                <button class={r.level} onclick={() => runRecipe(r)}>{r.title}</button>
+              {/each}
+            </div>
+          {/if}
         </section>
       {:else if !deck?.servers.length && deck}
         <section class="empty">
@@ -371,6 +403,8 @@
       {/if}
       {#if error}<div class="err foot">{error}</div>{/if}
     </aside>
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div class="split" onpointerdown={drag} ondblclick={() => updateSettings({ asideWidth: api.defaults.asideWidth })}></div>
 
     <div class="console">
       {#if current}
@@ -581,10 +615,21 @@
   .led.auto { background: var(--warn); box-shadow: 0 0 8px var(--warn); animation: pulse 1.4s ease-in-out infinite; }
   .gear { font-size: 15px; padding: 3px 10px; letter-spacing: 0; --tone-fill: transparent; }
   .muted { color: var(--text-low); }
-  main { flex: 1; display: grid; grid-template-columns: 370px 1fr; min-height: 0; }
+  main { flex: 1; display: grid; min-height: 0; }
+  .split { cursor: col-resize; background: var(--ground); border-left: 1px solid var(--line); border-right: 1px solid var(--line); }
+  .split:hover, :global(body.dragging) .split { background: var(--accent-dim); }
+  :global(body.dragging) { cursor: col-resize; user-select: none; }
+  :global(body.dragging) .screen { pointer-events: none; }
+  .fold {
+    background: none; border: none; clip-path: none; padding: 0; color: inherit; font-size: inherit;
+    letter-spacing: inherit; display: inline-flex; align-items: center; gap: 6px;
+  }
+  .fold:hover:not(:disabled) { background: none; color: var(--text-hi); }
+  .caret { display: inline-block; transition: transform 120ms linear; color: var(--accent-dim); }
+  .caret.shut { transform: rotate(-90deg); }
   aside {
     display: flex; flex-direction: column; gap: 16px; padding: 14px;
-    overflow-y: auto; background: rgba(7, 17, 26, 0.9); border-right: 1px solid var(--line);
+    overflow-y: auto; background: rgba(7, 17, 26, 0.9);
   }
   .tag { font-size: 11px; letter-spacing: 3px; text-transform: uppercase; color: var(--accent); }
   .tag.crit { color: var(--crit); }
@@ -609,7 +654,8 @@
   .pill.warn { border-color: var(--warn-line); background: var(--warn-fill); color: var(--warn); }
   .pill.bad { border-color: var(--crit-line); background: var(--crit-fill); color: var(--crit); }
   .site { display: flex; gap: 8px; align-items: center; padding: 3px 0; color: var(--text-hi); }
-  .site span:first-child { flex: 1; }
+  .site > span:first-child { flex: 1; display: flex; flex-direction: column; }
+  .dom { font-size: 11px; }
   .err { color: var(--crit); white-space: pre-wrap; }
   .foot { margin-top: auto; }
   .link { background: none; border: none; padding: 0; clip-path: none; color: var(--text-low); text-align: left; text-transform: none; letter-spacing: 0.3px; font-size: 12px; }

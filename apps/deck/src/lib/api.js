@@ -31,7 +31,7 @@ export function attach(id, onData, onExit) {
 export const on = (event, fn) => listen(event, (e) => fn(e.payload));
 
 const SETTINGS = 'deck.settings';
-export const defaults = { autoMinutes: 60, agentTabSeconds: 15, fontSize: 13 };
+export const defaults = { autoMinutes: 60, agentTabSeconds: 15, fontSize: 13, asideWidth: 370, folded: {} };
 export function loadSettings() {
   try {
     return { ...defaults, ...JSON.parse(localStorage.getItem(SETTINGS) ?? '{}') };

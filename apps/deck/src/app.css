@@ -4,7 +4,7 @@
   --surface-1: rgb(7, 17, 26);
   --surface-2: rgb(12, 26, 38);
   --line: rgb(29, 52, 70);
-  --line-strong: rgb(44, 77, 102);
+  --line-strong: rgb(58, 98, 128);
   --text-hi: rgb(219, 232, 239);
   --text-mid: rgb(167, 188, 200);
   --text-low: rgb(120, 145, 161);
@@ -51,14 +51,20 @@ button {
   letter-spacing: 1.2px;
   text-transform: uppercase;
   color: var(--text-hi);
-  background: var(--tone-fill);
-  border: 1px solid var(--tone-line);
-  padding: 6px 12px;
+  /* срезанные углы: обводка по диагонали рисуется фоном, рамка их не покрывает */
+  --diag: linear-gradient(to bottom right, transparent calc(50% - 1.4px), var(--tone-line) calc(50% - 1.4px),
+    var(--tone-line) calc(50% + 1.4px), transparent calc(50% + 1.4px));
+  background:
+    var(--diag) top left / var(--cut) var(--cut) no-repeat border-box,
+    var(--diag) bottom right / var(--cut) var(--cut) no-repeat border-box,
+    var(--tone-fill);
+  border: 2px solid var(--tone-line);
+  padding: 5px 11px;
   cursor: pointer;
   clip-path: polygon(var(--cut) 0, 100% 0, 100% calc(100% - var(--cut)), calc(100% - var(--cut)) 100%, 0 100%, 0 var(--cut));
   transition: border-color 120ms linear, background-color 120ms linear;
 }
-button:hover:not(:disabled) { border-color: var(--tone, var(--accent)); background: var(--accent-fill); }
+button:hover:not(:disabled) { --tone-line: var(--tone, var(--accent)); --tone-fill: var(--accent-fill); }
 button:disabled { opacity: 0.45; cursor: default; }
 button.primary { --tone: var(--accent); --tone-line: var(--accent-dim); --tone-fill: var(--accent-fill); }
 button.change { --tone: var(--accent); --tone-line: var(--line-strong); }
