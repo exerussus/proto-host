@@ -12,7 +12,7 @@ use tauri::{AppHandle, Emitter, State};
 struct Term {
     master: Box<dyn MasterPty + Send>,
     writer: Box<dyn Write + Send>,
-    child: Box<dyn Child + Send + Sync>,
+    killer: Box<dyn ChildKiller + Send + Sync>,
 }
 
 #[derive(Default, Clone)]
@@ -48,15 +48,17 @@ pub fn pty_open(
         cmd.cwd(home);
     }
     cmd.env("TERM", "xterm-256color");
-    let child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
+    let mut child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
     drop(pair.slave);
+    let killer = child.clone_killer();
     let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
     let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
 
     let id = terms.next.fetch_add(1, Ordering::SeqCst) + 1;
-    terms.map.lock().map_err(|e| e.to_string())?.insert(id, Term { master: pair.master, writer, child });
+    terms.map.lock().map_err(|e| e.to_string())?.insert(id, Term { master: pair.master, writer, killer });
 
-    let map = terms.map.clone();
+    // вывод — пока консоль открыта
+    let out = app.clone();
     std::thread::spawn(move || {
         let mut buf = [0u8; 16 * 1024];
         loop {
@@ -64,17 +66,21 @@ pub fn pty_open(
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     let data = base64::engine::general_purpose::STANDARD.encode(&buf[..n]);
-                    let _ = app.emit("pty", json!({ "id": id, "data": data }));
+                    let _ = out.emit("pty", json!({ "id": id, "data": data }));
                 }
             }
         }
-        let code = map
-            .lock()
-            .ok()
-            .and_then(|mut m| m.remove(&id))
-            .and_then(|mut t| t.child.wait().ok())
-            .map(|s| s.exit_code() as i64)
-            .unwrap_or(-1);
+    });
+
+    // конец — по завершению процесса: псевдоконсоль Windows сама вывод не закрывает
+    let map = terms.map.clone();
+    std::thread::spawn(move || {
+        let code = child.wait().map(|s| s.exit_code() as i64).unwrap_or(-1);
+        // дать дочитать последний вывод, затем закрыть консоль (читатель получит конец)
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        if let Ok(mut m) = map.lock() {
+            m.remove(&id);
+        }
         let _ = app.emit("pty-exit", json!({ "id": id, "code": code }));
     });
     Ok(id)
@@ -102,7 +108,7 @@ pub fn pty_resize(terms: State<'_, Terminals>, id: u64, cols: u16, rows: u16) ->
 #[tauri::command]
 pub fn pty_close(terms: State<'_, Terminals>, id: u64) -> Result<(), String> {
     if let Some(mut t) = terms.map.lock().map_err(|e| e.to_string())?.remove(&id) {
-        let _ = t.child.kill();
+        let _ = t.killer.kill();
     }
     Ok(())
 }

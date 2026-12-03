@@ -97,7 +97,7 @@ ADMIN_KEY="$(echo "$INIT_OUT" | sed -n 's/^ADMIN_KEY=//p')"
 cat > /etc/systemd/system/proto-host.service <<UNIT
 [Unit]
 Description=proto-host
-After=network-online.target
+After=network-online.target caddy.service
 Wants=network-online.target
 
 [Service]

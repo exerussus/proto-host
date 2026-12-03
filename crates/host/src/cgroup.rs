@@ -1,7 +1,6 @@
 //! Лимит памяти через cgroup v2: ядро само не даёт модулю съесть больше (вместо замеров и убийства).
 //! Нужен `Delegate=yes` в службе. Нет такой возможности (ПК, контейнер) — хост меряет память сам, как прежде.
 
-use std::ffi::CString;
 use std::path::{Path, PathBuf};
 
 pub struct Cgroups {
@@ -40,15 +39,12 @@ impl Cgroups {
         std::fs::write(dir.join("memory.max"), &max).map_err(|e| format!("memory.max: {e}"))?;
         // без подкачки: лимит — это лимит, а не медленная смерть в swap
         let _ = std::fs::write(dir.join("memory.swap.max"), "0");
-        let procs = CString::new(dir.join("cgroup.procs").to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
-        Ok(ModuleCgroup { dir, procs })
+        Ok(ModuleCgroup { dir })
     }
 }
 
 pub struct ModuleCgroup {
     pub dir: PathBuf,
-    /// Путь cgroup.procs для записи из дочернего процесса до exec.
-    pub procs: CString,
 }
 
 impl ModuleCgroup {
@@ -66,23 +62,6 @@ impl ModuleCgroup {
     pub fn freeze(&self, on: bool) -> bool {
         std::fs::write(self.dir.join("cgroup.freeze"), if on { "1" } else { "0" }).is_ok()
     }
-}
-
-/// В дочернем процессе до exec: перейти в cgroup модуля. Только async-signal-safe вызовы.
-pub fn enter_from_child(procs: &CString) -> std::io::Result<()> {
-    // SAFETY: open/write/close допустимы между fork и exec.
-    unsafe {
-        let fd = libc::open(procs.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        let n = libc::write(fd, b"0".as_ptr().cast(), 1);
-        libc::close(fd);
-        if n != 1 {
-            return Err(std::io::Error::last_os_error());
-        }
-    }
-    Ok(())
 }
 
 /// Память процесса по /proc (запасной путь без cgroup).

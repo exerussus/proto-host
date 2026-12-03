@@ -306,14 +306,6 @@ impl Module {
         if let Some(Account { uid, gid }) = account {
             cmd.uid(uid).gid(gid);
         }
-        if let Some(cg) = &cg {
-            let procs = cg.procs.clone();
-            // SAFETY: в дочернем процессе до exec — только open/write/close.
-            unsafe {
-                cmd.pre_exec(move || cgroup::enter_from_child(&procs));
-            }
-        }
-
         {
             let mut rt = lock(&self.rt);
             rt.stopping = false;
@@ -325,6 +317,12 @@ impl Module {
             Err(e) => return Err(HostError::internal(format!("не запустился: {e}"))),
         };
         let pid = child.id().unwrap_or(0);
+        // в cgroup модуля процесс переносит хост (root): сам модуль после смены пользователя на это прав не имеет
+        if let Some(cg) = &cg {
+            if let Err(e) = std::fs::write(cg.dir.join("cgroup.procs"), pid.to_string()) {
+                self.log.write("host", &format!("лимит памяти через cgroup не применён: {e}"));
+            }
+        }
 
         for (pipe, source) in [
             (child.stdout.take().map(|p| Box::new(p) as Box<dyn tokio::io::AsyncRead + Unpin + Send>), "out"),
