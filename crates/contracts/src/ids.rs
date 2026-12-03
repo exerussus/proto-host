@@ -18,7 +18,7 @@ mod tests {
     #[test]
     fn ids() {
         assert!(is_valid_id("echo"));
-        assert!(is_valid_id("battlefields-wiki"));
+        assert!(is_valid_id("game-wiki"));
         assert!(is_valid_id("0x"));
         assert!(!is_valid_id(""));
         assert!(!is_valid_id("-a"));

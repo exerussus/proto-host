@@ -50,8 +50,7 @@ ph server setup s2 ssh-harden                            вход только �
 
 Без `ph server`: на сервере от root
 `curl -fsSL https://github.com/exerussus/proto-host/releases/latest/download/install.sh | bash -s -- api.example.com [--port 443]`.
-Повторный запуск обновляет хост; данные, модули, сайты и ключи сохраняются. Хост 0.x (.NET) обновляется так же:
-установщик сначала делает снимок `/var/lib/proto-host` и `/etc/caddy` в `/root`.
+Повторный запуск обновляет хост; данные, модули, сайты и ключи сохраняются.
 
 ## Каждый день
 
@@ -70,8 +69,8 @@ ph remove echo                   удалить (в корзину на серв
 -s <сервер>                      другой сервер, не меняя текущий; --json — ответ JSON; --yes — без вопросов
 ```
 
-Серверы: `ph profiles`, `ph use <имя>`, `ph connect <имя> <ssh-цель>` (через ssh, хост 1.x),
-`ph login <адрес> <админ-ключ>` (по HTTPS, как в 0.x). На самом сервере `ph` работает без входа.
+Серверы: `ph profiles`, `ph use <имя>`, `ph connect <имя> <ssh-цель>` (через ssh),
+`ph login <адрес> <админ-ключ>` (по HTTPS). На самом сервере `ph` работает без входа.
 
 ## Сайты
 
@@ -87,8 +86,7 @@ ph site publish land ./build --key PHS-… --url https://api.example.com
 ph site download land                     текущий релиз одним zip
 ```
 
-Файлы хранятся по SHA-256, релиз — жёсткие ссылки на них. Сжатые копии (gzip) готовятся при публикации; файлы
-с хешем в имени (`main.4OKZPFFG.js`) и `/_app/immutable/` кэшируются на год, остальное — с проверкой (ETag).
+Сжатые копии (gzip) готовятся при публикации; файлы с хешем в имени (`main.4OKZPFFG.js`) и `/_app/immutable/` кэшируются на год, остальное — с проверкой (ETag).
 Заголовки безопасности по умолчанию: `nosniff`, `X-Frame-Options`, `Referrer-Policy`, HSTS на порту 443.
 Без своего домена сайт виден по `https://<хост>/s/<id>/`.
 
@@ -155,7 +153,7 @@ Package Manager → Add package from git URL:
 (сборка `Exerussus.ProtoHost` — добавьте её в references своего asmdef).
 
 В редакторе (`Exerussus.ProtoHost.Editor`): `PhCli.SitePublish(server, "land", folder)`, `PhCli.Deploy(…)`,
-`PhCli.Run(server, "status")` — вызов `ph --json` для страниц и команд Nexus.
+`PhCli.Run(server, "status")` — вызов `ph --json` из своих инструментов редактора.
 
 ```csharp
 var echo = new ProtoClient("https://api.example.com:8443", "echo");
@@ -176,7 +174,7 @@ Deck (`apps/deck`, установщик — в релизе) — вкладка 
 ```json
 {
   "servers": [{ "name": "s2", "host": "203.0.113.5", "domain": "api.example.com", "sets": ["server", "proto-host", "mine"] }],
-  "actions": [{ "set": "mine", "id": "relay", "title": "Мой сервис", "cmd": "systemctl status my-service --no-pager", "level": "read" }],
+  "actions": [{ "set": "mine", "id": "svc", "title": "Мой сервис", "cmd": "systemctl status my-service --no-pager", "level": "read" }],
   "recipes": [{ "id": "my-service", "title": "Поставить мой сервис", "script": "recipes/my-service.sh", "sets": ["mine"] }],
   "agent": { "confirm": "danger" }
 }
@@ -203,10 +201,3 @@ efc --channel <папка> call servers | status s2 | ph s2 deploy echo out | ac
 - Ночной бэкап в 4:00 (время сервера): `backups/<id>/`, хранятся 7. Копия на другой сервер — `backupPeer` в
   `host.json`: `{ "ssh": "root@<другой сервер>" }` (ssh-ключ root этого сервера добавлен там).
 - Журналы: `journalctl -u proto-host -n 100`, `journalctl -u caddy -n 100`.
-
-## Выпуск
-
-`git tag v1.2.3 && git push origin v1.2.3` — GitHub Actions проверяет (тесты, `tests/e2e.sh` от root), собирает
-статические `protohost` и `ph` под Linux, `ph.exe` и установщик Deck и выкладывает релиз. Обновить серверы —
-кнопка «Обновить proto-host» в Deck или установщик ещё раз. Локально: `build.cmd` (проверка), `release.cmd` (`ph.exe`
-для этого ПК), на Linux/WSL — `sudo tests/e2e.sh`.
