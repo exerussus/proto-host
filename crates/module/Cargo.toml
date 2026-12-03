@@ -15,4 +15,9 @@ base64.workspace = true
 rand.workspace = true
 tokio.workspace = true
 axum.workspace = true
-rusqlite.workspace = true
+rusqlite = { workspace = true, optional = true }
+
+[features]
+# база module.db, ключ-значение и вход игроков; без неё SDK собирается без компилятора C (musl с любой машины)
+default = ["sqlite"]
+sqlite = ["dep:rusqlite"]

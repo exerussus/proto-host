@@ -36,7 +36,9 @@ pub fn ensure_key() -> Result<(String, bool), String> {
     if !public.is_file() {
         std::fs::create_dir_all(ssh_dir()).map_err(|e| e.to_string())?;
         let host = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "pc".into());
-        let out = Command::new("ssh-keygen")
+        let mut keygen = Command::new("ssh-keygen");
+        crate::agent::hide_window(&mut keygen);
+        let out = keygen
             .args(["-q", "-t", "ed25519", "-N", "", "-C"])
             .arg(format!("deck@{host}"))
             .arg("-f")
@@ -197,7 +199,9 @@ pub fn batch_args(alias: &str, command: &str) -> Vec<String> {
 /// Выполнить команду на сервере и собрать вывод; `stdin` — что подать на вход (скрипт рецепта).
 pub fn run_batch(alias: &str, command: &str, stdin: Option<&[u8]>) -> Result<Output, String> {
     use std::io::Write;
-    let mut child = Command::new(ssh_program())
+    let mut cmd = Command::new(ssh_program());
+    crate::agent::hide_window(&mut cmd);
+    let mut child = cmd
         .args(batch_args(alias, command))
         .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())

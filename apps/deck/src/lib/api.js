@@ -10,6 +10,7 @@ export const ptyResize = (id, cols, rows) => invoke('pty_resize', { id, cols, ro
 export const ptyClose = (id) => invoke('pty_close', { id });
 export const agentAnswer = (id, yes) => invoke('agent_answer', { id, yes });
 export const agentStatus = () => invoke('agent_status');
+export const agentAuto = (minutes) => invoke('agent_auto', { minutes });
 
 // вывод терминалов: один слушатель на всё окно
 const sinks = new Map();
@@ -27,5 +28,21 @@ export function attach(id, onData, onExit) {
   };
 }
 
-export const onAgentAsk = (fn) => listen('agent-ask', (e) => fn(e.payload));
-export const onAgentAsked = (fn) => listen('agent-asked', (e) => fn(e.payload));
+export const on = (event, fn) => listen(event, (e) => fn(e.payload));
+
+const SETTINGS = 'deck.settings';
+export const defaults = { autoMinutes: 60, agentTabSeconds: 15, fontSize: 13 };
+export function loadSettings() {
+  try {
+    return { ...defaults, ...JSON.parse(localStorage.getItem(SETTINGS) ?? '{}') };
+  } catch {
+    return { ...defaults };
+  }
+}
+export function saveSettings(s) {
+  try {
+    localStorage.setItem(SETTINGS, JSON.stringify(s));
+  } catch {
+    /* хранилище недоступно — настройки живут до закрытия */
+  }
+}

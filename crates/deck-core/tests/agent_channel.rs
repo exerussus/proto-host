@@ -10,6 +10,24 @@ use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
+#[derive(Default)]
+struct Watch {
+    log: std::sync::Mutex<Vec<String>>,
+}
+
+impl deck_core::agent::Observer for Watch {
+    fn start(&self, server: &str, title: &str) -> u64 {
+        self.log.lock().unwrap().push(format!("start {server} {title}"));
+        1
+    }
+    fn output(&self, _id: u64, text: &str) {
+        self.log.lock().unwrap().push(format!("out {}", text.trim()));
+    }
+    fn end(&self, _id: u64, code: i32) {
+        self.log.lock().unwrap().push(format!("end {code}"));
+    }
+}
+
 struct Answer {
     yes: AtomicBool,
     asked: AtomicUsize,
@@ -48,7 +66,13 @@ fn agent_over_efc() {
     config.save().unwrap();
 
     let answer = Arc::new(Answer { yes: AtomicBool::new(false), asked: AtomicUsize::new(0) });
-    let agent = Agent { config_path: config.path.clone(), ph: "/bin/echo".into(), confirm: answer.clone() };
+    let watch = Arc::new(Watch::default());
+    let agent = Agent {
+        config_path: config.path.clone(),
+        ph: "/bin/echo".into(),
+        confirm: answer.clone(),
+        observer: Some(watch.clone()),
+    };
     let channel = config.channel_dir();
     let server = EfcServer::start(ServerConfig::new(&channel, "ph-agent", "test"), Arc::new(agent)).unwrap();
     let client = Client::open(&channel);
@@ -74,6 +98,11 @@ fn agent_over_efc() {
     let (code, out, _, _) = call(&client, "exec", &["s1", "echo", "привет"]);
     assert_eq!(code, 0);
     assert_eq!(out.trim(), "привет");
+    {
+        let log = watch.log.lock().unwrap();
+        let n = log.len();
+        assert_eq!(&log[n - 3..], ["start s1 echo привет", "out привет", "end 0"], "{log:?}");
+    }
 
     // ph: опасная команда спрашивает, чтение — нет (ph подменён на echo: видны аргументы)
     let before = answer.asked.load(Ordering::SeqCst);

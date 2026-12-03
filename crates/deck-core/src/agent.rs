@@ -22,11 +22,30 @@ pub trait Confirm: Send + Sync {
     fn confirm(&self, text: &str) -> bool;
 }
 
+/// Кто показывает работу агента человеку (Deck — вкладкой терминала сервера).
+pub trait Observer: Send + Sync {
+    /// Начало команды на сервере; возвращает номер для вывода и конца.
+    fn start(&self, server: &str, title: &str) -> u64;
+    fn output(&self, id: u64, text: &str);
+    fn end(&self, id: u64, code: i32);
+}
+
 pub struct Agent {
     pub config_path: PathBuf,
     /// Программа ph (для `ph …` от имени агента).
     pub ph: PathBuf,
     pub confirm: Arc<dyn Confirm>,
+    pub observer: Option<Arc<dyn Observer>>,
+}
+
+/// Запуск без окна консоли (Windows): окно Deck не мигает чёрными окнами при каждом вызове агента.
+pub fn hide_window(cmd: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
 }
 
 /// Уровень команды ph по её аргументам.
@@ -118,7 +137,9 @@ impl Agent {
                     .find(|a| &a.id == id)
                     .ok_or_else(|| bad(format!("нет кнопки «{id}»")))?;
                 self.gate(ctx, a.level, &format!("{} на {}: {}", a.title, s.name, a.cmd))?;
-                Ok(self.exec(ctx, Command::new(ssh::ssh_program()).args(ssh::batch_args(&s.name, &a.cmd)), None))
+                let mut cmd = Command::new(ssh::ssh_program());
+                cmd.args(ssh::batch_args(&s.name, &a.cmd));
+                Ok(self.exec(ctx, &s.name, &a.title, &mut cmd, None))
             }
             "exec" => {
                 let s = server(0)?;
@@ -127,7 +148,9 @@ impl Agent {
                 }
                 let cmd = args[1..].join(" ");
                 self.gate(ctx, Level::Danger, &format!("команда на {} от root: {cmd}", s.name))?;
-                Ok(self.exec(ctx, Command::new(ssh::ssh_program()).args(ssh::batch_args(&s.name, &cmd)), None))
+                let mut c = Command::new(ssh::ssh_program());
+                c.args(ssh::batch_args(&s.name, &cmd));
+                Ok(self.exec(ctx, &s.name, &cmd, &mut c, None))
             }
             "ph" => {
                 let s = server(0)?;
@@ -138,7 +161,7 @@ impl Agent {
                 self.gate(ctx, ph_level(&rest), &format!("ph {} на {}", rest.join(" "), s.name))?;
                 let mut cmd = Command::new(&self.ph);
                 cmd.arg("-s").arg(&s.name).arg("--json").arg("--yes").args(&rest);
-                let mut out = self.exec(ctx, &mut cmd, None);
+                let mut out = self.exec(ctx, &s.name, &format!("ph {}", rest.join(" ")), &mut cmd, None);
                 if out.exit == 0 {
                     if let Ok(v) = serde_json::from_str::<Value>(&out.output) {
                         out.data = v;
@@ -150,7 +173,7 @@ impl Agent {
                 let s = server(0)?;
                 let mut cmd = Command::new(&self.ph);
                 cmd.args(["-s", &s.name, "--json", "status"]);
-                let mut out = self.exec(ctx, &mut cmd, None);
+                let mut out = self.exec(ctx, &s.name, "ph status", &mut cmd, None);
                 if let Ok(v) = serde_json::from_str::<Value>(&out.output) {
                     out.data = v;
                 }
@@ -165,20 +188,31 @@ impl Agent {
                 let remote = recipes::remote_command(&rargs);
                 let mut cmd = Command::new(ssh::ssh_program());
                 cmd.args(ssh::batch_args(&s.name, &remote));
-                Ok(self.exec(ctx, &mut cmd, Some(text.into_bytes())))
+                Ok(self.exec(ctx, &s.name, &r.title, &mut cmd, Some(text.into_bytes())))
             }
             other => Err(Outcome::fail(3, format!("нет команды «{other}»"), Some("unknown-command"))),
         }
     }
 
-    /// Запустить процесс, писать вывод в лог вызова, остановить по отмене.
-    fn exec(&self, ctx: &Ctx, cmd: &mut Command, stdin: Option<Vec<u8>>) -> Outcome {
+    /// Запустить процесс без окна, писать вывод в лог вызова и наблюдателю, остановить по отмене.
+    fn exec(&self, ctx: &Ctx, server: &str, title: &str, cmd: &mut Command, stdin: Option<Vec<u8>>) -> Outcome {
+        hide_window(cmd);
         cmd.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        let watch = self.observer.clone().map(|o| {
+            let id = o.start(server, title);
+            (o, id)
+        });
+        let finish = |out: Outcome| {
+            if let Some((o, id)) = &watch {
+                o.end(*id, out.exit);
+            }
+            out
+        };
         let mut child = match cmd.spawn() {
             Ok(c) => c,
-            Err(e) => return Outcome::fail(1, format!("не запустить: {e}"), None),
+            Err(e) => return finish(Outcome::fail(1, format!("не запустить: {e}"), None)),
         };
         if let (Some(data), Some(mut pipe)) = (stdin, child.stdin.take()) {
             std::thread::spawn(move || {
@@ -202,8 +236,22 @@ impl Agent {
                 String::from_utf8_lossy(&all).to_string()
             })
         };
-        let out_t = reader(Box::new(child.stdout.take().expect("stdout")), Some(Box::new(ctx.log_sink())));
-        let err_t = reader(Box::new(child.stderr.take().expect("stderr")), None);
+        let sink = ctx.log_sink();
+        let out_watch = watch.clone();
+        let out_t = reader(
+            Box::new(child.stdout.take().expect("stdout")),
+            Some(Box::new(move |t: &str| {
+                sink(t);
+                if let Some((o, id)) = &out_watch {
+                    o.output(*id, t);
+                }
+            })),
+        );
+        let err_watch = watch.clone();
+        let err_t = reader(
+            Box::new(child.stderr.take().expect("stderr")),
+            err_watch.map(|(o, id)| Box::new(move |t: &str| o.output(id, t)) as Box<dyn Fn(&str) + Send>),
+        );
         let status = loop {
             match child.try_wait() {
                 Ok(Some(s)) => break Some(s),
@@ -218,7 +266,7 @@ impl Agent {
         };
         let output = out_t.join().unwrap_or_default();
         let error = err_t.join().unwrap_or_default();
-        match status {
+        finish(match status {
             None => Outcome::cancelled().with_output(output),
             Some(s) if s.success() => Outcome::ok(output),
             Some(s) => {
@@ -226,7 +274,7 @@ impl Agent {
                 let msg = if e.is_empty() { format!("код {}", s.code().unwrap_or(-1)) } else { e };
                 Outcome::fail(1, msg, None).with_output(output)
             }
-        }
+        })
     }
 }
 

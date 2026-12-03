@@ -4,7 +4,6 @@
 #   … | bash -s -- api.example.com --port 443          публичный порт (по умолчанию 8443)
 #   … | bash -s -- api.example.com --archive <путь|URL>  своя сборка proto-host-linux-x64.tar.gz
 # Повторный запуск безопасен: обновляет хост и Caddy, данные, модули, сайты и админ-ключ сохраняются.
-# Переезд с хоста 0.x (.NET): перед заменой делается снимок /var/lib/proto-host и /etc/caddy в /root.
 # В конце печатается машиночитаемая строка RESULT=ok|… (по ней работает Deck).
 set -euo pipefail
 
@@ -48,9 +47,6 @@ if [ "$PORT" = 443 ] && ss -ltnp 2>/dev/null | grep -q ':443 ' && ! ss -ltnp 2>/
   die "порт 443 занят другой программой — укажите --port 8443"
 fi
 
-OLD_DOTNET=0
-[ -x "$BASE/current/ProtoHost" ] && [ ! -x "$BASE/current/protohost" ] && OLD_DOTNET=1
-
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
@@ -65,15 +61,6 @@ tar -xzf "$TMP/host.tgz" -C "$TMP/x"
 NEW_VERSION="$("$TMP/x/protohost" version 2>/dev/null || true)"
 [ -n "$NEW_VERSION" ] || die "сборка не запускается на этом сервере"
 echo "версия $NEW_VERSION"
-
-if [ "$OLD_DOTNET" = 1 ]; then
-  say "Переезд с хоста 0.x: снимок данных"
-  SNAP="/root/proto-host-before-1.0-$(date +%Y%m%d-%H%M%S).tar.gz"
-  systemctl stop proto-host 2>/dev/null || true
-  tar -czf "$SNAP" -C / var/lib/proto-host etc/caddy 2>/dev/null || tar -czf "$SNAP" -C / var/lib/proto-host
-  chmod 600 "$SNAP"
-  echo "снимок: $SNAP (откат: распаковать в / и поставить хост 0.x установщиком 0.x)"
-fi
 
 say "Хост"
 REL="$BASE/releases/$(date -u +%Y%m%d%H%M%S)"
@@ -135,7 +122,6 @@ fi
 
 # маршруты собирает хост: caddy.json для старта, дальше — через админку Caddy (unix-сокет, только root)
 PROTOHOST_ROOT="$DATA" "$BASE/current/protohost" caddy-config >/dev/null
-[ -f /etc/caddy/Caddyfile ] && mv -f /etc/caddy/Caddyfile /etc/caddy/Caddyfile.before-1.0
 
 cat > /etc/systemd/system/caddy.service <<UNIT
 [Unit]

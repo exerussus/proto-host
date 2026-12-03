@@ -42,6 +42,7 @@ pub fn run() {
             pty::pty_close,
             agent::agent_answer,
             agent::agent_status,
+            agent::agent_auto,
         ])
         .setup(|app| {
             let handle = app.handle().clone();

@@ -6,9 +6,10 @@
   let deck = $state(null);
   let error = $state('');
   let current = $state(null);
-  let tabs = $state([]); // { key, server, kind, args, title, closable, exit }
-  let active = $state({}); // сервер → ключ видимой вкладки терминала
+  let tabs = $state([]); // { key, server, kind, args, title, closable, exit, agent }
+  let active = $state({}); // сервер → ключ видимой вкладки
   let refs = {};
+  let feeds = {}; // вывод агента, пришедший до появления терминала
   let modules = $state({});
   let sites = $state({});
   let filter = $state('');
@@ -17,8 +18,15 @@
   let asks = $state([]);
   let adding = $state(null);
   let recipeForm = $state(null);
-  let editingPath = $state(null);
   let agent = $state(null);
+  let autoLeft = $state(0);
+  let agentPanel = $state(false);
+  let autoConfirm = $state(false);
+  let settingsOpen = $state(false);
+  let settings = $state(api.loadSettings());
+  let pathDraft = $state('');
+  let toast = $state(null);
+  let busy = $state({}); // сервер → идёт команда агента
   let jobSeq = 0;
 
   const server = $derived(deck?.servers.find((s) => s.name === current) ?? null);
@@ -76,11 +84,13 @@
 
   function closeTab(t) {
     tabs = tabs.filter((x) => x.key !== t.key);
+    delete refs[t.key];
+    delete feeds[t.key];
     if (active[t.server] === t.key) active[t.server] = `ssh:${t.server}`;
   }
 
   async function refresh(name = current) {
-    if (!name) return;
+    if (!name || name === '+') return;
     modules[name] = { ...(modules[name] ?? {}), loading: true };
     try {
       const st = await api.ph(name, ['status']);
@@ -155,10 +165,68 @@
     sort = sort.key === key ? { key, dir: -sort.dir } : { key, dir: 1 };
   }
 
+  // ---- агент ----
+
+  async function pollAgent() {
+    try {
+      agent = await api.agentStatus();
+      autoLeft = agent?.autoSeconds ?? 0;
+    } catch {
+      /* окно ещё поднимается */
+    }
+  }
+
+  async function setAuto(minutes) {
+    try {
+      agent = await api.agentAuto(minutes);
+      autoLeft = agent?.autoSeconds ?? 0;
+    } catch (e) {
+      error = String(e);
+    }
+    autoConfirm = false;
+  }
+
+  const clock = (s) => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+
+  function agentRun(p) {
+    const key = `agent:${p.id}`;
+    feeds[key] = '';
+    tabs.push({ key, server: p.server, kind: 'feed', title: p.title, closable: true, agent: true });
+    active[p.server] = key;
+    busy[p.server] = (busy[p.server] ?? 0) + 1;
+  }
+
+  function agentOut(p) {
+    const key = `agent:${p.id}`;
+    if (refs[key]) refs[key].write(p.text);
+    else feeds[key] = (feeds[key] ?? '') + p.text;
+  }
+
+  function agentEnd(p) {
+    const key = `agent:${p.id}`;
+    const t = tabs.find((x) => x.key === key);
+    if (!t) return;
+    t.exit = p.code;
+    busy[t.server] = Math.max(0, (busy[t.server] ?? 1) - 1);
+    const line = p.code === 0 ? '\x1b[32m— готово\x1b[0m' : `\x1b[31m— ошибка (${p.code})\x1b[0m`;
+    refs[key]?.write(`\r\n${line}\r\n`);
+    if (p.code === 0 && settings.agentTabSeconds > 0) {
+      setTimeout(() => {
+        const still = tabs.find((x) => x.key === key);
+        if (still) closeTab(still);
+      }, settings.agentTabSeconds * 1000);
+    }
+    if (t.server === current) refresh(t.server);
+  }
+
+  function updateSettings(patch) {
+    settings = { ...settings, ...patch };
+    api.saveSettings(settings);
+  }
+
   async function savePath() {
     try {
-      deck = await api.setDeckPath(editingPath);
-      editingPath = null;
+      deck = await api.setDeckPath(pathDraft);
       load();
     } catch (e) {
       error = String(e);
@@ -167,12 +235,26 @@
 
   onMount(() => {
     load();
-    api.agentStatus().then((s) => (agent = s));
-    const a = api.onAgentAsk((p) => asks.push(p));
-    const b = api.onAgentAsked((p) => (asks = asks.filter((x) => x.id !== p.id)));
+    pollAgent();
+    const poll = setInterval(pollAgent, 5000);
+    const tick = setInterval(() => {
+      if (autoLeft > 0) autoLeft -= 1;
+    }, 1000);
+    const offs = [
+      api.on('agent-ask', (p) => asks.push(p)),
+      api.on('agent-asked', (p) => (asks = asks.filter((x) => x.id !== p.id))),
+      api.on('agent-run', agentRun),
+      api.on('agent-out', agentOut),
+      api.on('agent-end', agentEnd),
+      api.on('agent-auto-pass', (p) => {
+        toast = p.text;
+        setTimeout(() => (toast = null), 4000);
+      }),
+    ];
     return () => {
-      a.then((f) => f());
-      b.then((f) => f());
+      clearInterval(poll);
+      clearInterval(tick);
+      offs.forEach((o) => o.then((f) => f()));
     };
   });
 
@@ -185,7 +267,9 @@
   <header>
     <nav>
       {#each deck?.servers ?? [] as s (s.name)}
-        <button class="tab" class:on={current === s.name} onclick={() => open(s.name)}>{s.name}</button>
+        <button class="tab" class:on={current === s.name} onclick={() => open(s.name)}>
+          {s.name}{#if busy[s.name]}<span class="pulse"></span>{/if}
+        </button>
       {/each}
       {#if tabs.some((t) => t.server === '+')}
         <button class="tab" class:on={current === '+'} onclick={() => (current = '+')}>новый</button>
@@ -193,10 +277,11 @@
       <button class="tab add" onclick={() => (adding = { name: '', host: '', domain: '' })}>+</button>
     </nav>
     <div class="right">
-      {#if agent}
-        <span class="dot" class:ok={agent.ok} title={agent.ok ? agent.channel : agent.error}></span>
-        <span class="muted">агенты</span>
-      {/if}
+      <button class="agent" class:auto={autoLeft > 0} onclick={() => (agentPanel = true)}>
+        <span class="led" class:ok={agent?.ok} class:auto={autoLeft > 0}></span>
+        {autoLeft > 0 ? `авто ${clock(autoLeft)}` : 'агенты'}
+      </button>
+      <button class="gear" onclick={() => { pathDraft = deck?.deckPath ?? ''; settingsOpen = true; }}>⚙</button>
     </div>
   </header>
 
@@ -204,6 +289,7 @@
     <aside>
       {#if server}
         <section class="head">
+          <div class="tag">сервер</div>
           <div class="name">{server.name}</div>
           <div class="muted">{server.user}@{server.host}</div>
           {#if server.domain}<div class="muted">{server.domain}</div>{/if}
@@ -283,28 +369,16 @@
           <button class="primary" onclick={() => (adding = { name: '', host: '', domain: '' })}>Добавить сервер</button>
         </section>
       {/if}
-
-      <footer>
-        {#if error}<div class="err">{error}</div>{/if}
-        {#if editingPath !== null}
-          <input bind:value={editingPath} />
-          <div class="row">
-            <button onclick={savePath}>Сохранить</button>
-            <button onclick={() => (editingPath = null)}>Отмена</button>
-          </div>
-        {:else if deck}
-          <button class="link" onclick={() => (editingPath = deck.deckPath)}>{deck.deckPath}</button>
-        {/if}
-      </footer>
+      {#if error}<div class="err foot">{error}</div>{/if}
     </aside>
 
     <div class="console">
       {#if current}
         <div class="subtabs">
           {#each tabs.filter((t) => t.server === current) as t (t.key)}
-            <span class="sub" class:on={active[current] === t.key}>
+            <span class="sub" class:on={active[current] === t.key} class:agent={t.agent}>
               <button class="link" onclick={() => (active[current] = t.key)}>
-                {t.title}{#if t.exit !== undefined}&nbsp;{t.exit === 0 ? '✓' : '✗'}{/if}
+                {#if t.agent}<span class="mark">агент</span>{/if}{t.title}{#if t.exit !== undefined}&nbsp;{t.exit === 0 ? '✓' : '✗'}{/if}
               </button>
               {#if t.closable}<button class="x" onclick={() => closeTab(t)}>×</button>{/if}
             </span>
@@ -317,7 +391,13 @@
             bind:this={refs[t.key]}
             kind={t.kind}
             args={t.args}
+            fontSize={settings.fontSize}
             visible={t.server === current && active[current] === t.key}
+            takeFeed={() => {
+              const early = feeds[t.key] ?? '';
+              delete feeds[t.key];
+              return early;
+            }}
             onExit={(code) => {
               t.exit = code;
               if (code === 0) t.onDone?.();
@@ -329,9 +409,100 @@
   </main>
 </div>
 
+{#if toast}
+  <div class="toast"><span class="mark">авто</span>{toast}</div>
+{/if}
+
+{#if agentPanel}
+  <div class="modal">
+    <div class="card">
+      <div class="tag">агенты</div>
+      <h2>Канал для агентов</h2>
+      <div class="kv">
+        <span>канал</span>
+        <span class:okText={agent?.ok} class:badText={!agent?.ok}>{agent?.ok ? agent.channel : agent?.error ?? '—'}</span>
+      </div>
+      <div class="warnbox">
+        В автоматическом режиме агент выполняет команды без вопросов: удаление модулей и сайтов, восстановление
+        данных поверх текущих, перезагрузку сервера и любые команды от root на всех серверах из deck.json.
+        Ошибка или неверно понятое указание агента применяется сразу и может уничтожить данные или остановить
+        сервисы. Режим выключается сам через заданное время или кнопкой здесь; при закрытии Deck он сбрасывается.
+      </div>
+      <div class="kv">
+        <span>автоматический режим</span>
+        {#if autoLeft > 0}
+          <span class="warnText">включён, осталось {clock(autoLeft)}</span>
+        {:else}
+          <span>выключен</span>
+        {/if}
+      </div>
+      <div class="row">
+        {#if autoLeft > 0}
+          <button class="primary" onclick={() => setAuto(0)}>Выключить</button>
+        {:else}
+          <button class="warn" onclick={() => (autoConfirm = true)} disabled={!agent?.ok}>Включить на {settings.autoMinutes} мин</button>
+        {/if}
+        <button onclick={() => (agentPanel = false)}>Закрыть</button>
+      </div>
+    </div>
+  </div>
+{/if}
+
+{#if autoConfirm}
+  <div class="modal top">
+    <div class="card danger-card">
+      <div class="tag crit">подтверждение</div>
+      <h2>Включить автоматический режим на {settings.autoMinutes} мин?</h2>
+      <div class="row">
+        <button class="danger" onclick={() => setAuto(settings.autoMinutes)}>Включить</button>
+        <button onclick={() => (autoConfirm = false)}>Отмена</button>
+      </div>
+    </div>
+  </div>
+{/if}
+
+{#if settingsOpen}
+  <div class="modal">
+    <div class="card wide">
+      <div class="tag">настройки</div>
+      <h2>Deck</h2>
+      <label class="field">
+        <span>автоматический режим, мин</span>
+        <select value={settings.autoMinutes} onchange={(e) => updateSettings({ autoMinutes: Number(e.currentTarget.value) })}>
+          {#each [15, 30, 60, 120, 240] as m (m)}<option value={m}>{m}</option>{/each}
+        </select>
+      </label>
+      <label class="field">
+        <span>вкладки агента закрываются через, с</span>
+        <select value={settings.agentTabSeconds} onchange={(e) => updateSettings({ agentTabSeconds: Number(e.currentTarget.value) })}>
+          {#each [[0, 'не закрывать'], [5, '5'], [15, '15'], [60, '60']] as [v, l] (v)}<option value={v}>{l}</option>{/each}
+        </select>
+      </label>
+      <label class="field">
+        <span>размер шрифта терминала</span>
+        <select value={settings.fontSize} onchange={(e) => updateSettings({ fontSize: Number(e.currentTarget.value) })}>
+          {#each [11, 12, 13, 14, 15, 16] as f (f)}<option value={f}>{f}</option>{/each}
+        </select>
+      </label>
+      <label class="field">
+        <span>deck.json</span>
+        <input bind:value={pathDraft} />
+      </label>
+      <div class="row">
+        <button onclick={savePath} disabled={!pathDraft || pathDraft === deck?.deckPath}>Сохранить путь</button>
+        <button onclick={() => load(current)}>Перечитать серверы</button>
+      </div>
+      <div class="row end">
+        <button class="primary" onclick={() => (settingsOpen = false)}>Готово</button>
+      </div>
+    </div>
+  </div>
+{/if}
+
 {#if adding}
   <div class="modal">
     <form class="card" onsubmit={(e) => { e.preventDefault(); submitAdd(); }}>
+      <div class="tag">сервер</div>
       <h2>Новый сервер</h2>
       <input placeholder="имя" bind:value={adding.name} required pattern="[a-z0-9][a-z0-9-]{'{0,31}'}" />
       <input placeholder="IP" bind:value={adding.host} required />
@@ -347,6 +518,7 @@
 {#if recipeForm}
   <div class="modal">
     <form class="card" onsubmit={(e) => { e.preventDefault(); submitRecipe(); }}>
+      <div class="tag">рецепт</div>
       <h2>{recipeForm.recipe.title}</h2>
       <input placeholder="домен" bind:value={recipeForm.domain} required />
       <select bind:value={recipeForm.port}>
@@ -363,7 +535,8 @@
 
 {#if confirm}
   <div class="modal">
-    <div class="card">
+    <div class="card danger-card">
+      <div class="tag crit">опасно</div>
       <h2>{confirm.title}</h2>
       <pre>{confirm.text}</pre>
       <div class="row">
@@ -375,9 +548,10 @@
 {/if}
 
 {#if asks.length}
-  <div class="modal">
-    <div class="card">
-      <h2>Агент</h2>
+  <div class="modal top">
+    <div class="card danger-card">
+      <div class="tag crit">агент</div>
+      <h2>Разрешить?</h2>
       <pre>{asks[0].text}</pre>
       <div class="row">
         <button class="danger" onclick={() => api.agentAnswer(asks[0].id, true)}>Разрешить</button>
@@ -389,48 +563,104 @@
 
 <style>
   .app { display: flex; flex-direction: column; height: 100%; }
-  header { display: flex; align-items: center; justify-content: space-between; padding: 6px 10px; background: var(--panel); border-bottom: 1px solid var(--line); }
+  header {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 8px 12px; background: rgba(5, 13, 21, 0.92); border-bottom: 1px solid var(--line);
+  }
   nav { display: flex; gap: 4px; flex-wrap: wrap; }
-  .tab { background: transparent; border-color: transparent; padding: 5px 12px; }
-  .tab.on { background: var(--panel-2); border-color: var(--line); }
-  .tab.add { color: var(--muted); }
+  .tab { --tone-fill: transparent; --tone-line: transparent; padding: 6px 14px; letter-spacing: 2px; display: inline-flex; align-items: center; gap: 6px; }
+  .tab.on { --tone-fill: var(--accent-fill); --tone-line: var(--accent-dim); color: var(--accent); }
+  .tab.add { color: var(--text-low); }
+  .pulse { width: 6px; height: 6px; background: var(--accent); border-radius: 50%; animation: pulse 1s ease-in-out infinite; }
+  @keyframes pulse { 50% { opacity: 0.2; } }
   .right { display: flex; align-items: center; gap: 6px; }
-  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--danger); display: inline-block; }
-  .dot.ok { background: var(--ok); }
-  .muted { color: var(--muted); }
-  main { flex: 1; display: grid; grid-template-columns: 360px 1fr; min-height: 0; }
-  aside { display: flex; flex-direction: column; gap: 14px; padding: 12px; overflow-y: auto; background: var(--panel); border-right: 1px solid var(--line); }
-  .head .name { font-size: 18px; font-weight: 600; }
-  h3 { margin: 0 0 8px; font-size: 11px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); display: flex; align-items: center; gap: 6px; }
+  .agent { display: inline-flex; align-items: center; gap: 8px; --tone-fill: transparent; }
+  .agent.auto { --tone: var(--warn); --tone-line: var(--warn-line); --tone-fill: var(--warn-fill); color: var(--warn); }
+  .led { width: 7px; height: 7px; border-radius: 50%; background: var(--crit); }
+  .led.ok { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+  .led.auto { background: var(--warn); box-shadow: 0 0 8px var(--warn); animation: pulse 1.4s ease-in-out infinite; }
+  .gear { font-size: 15px; padding: 3px 10px; letter-spacing: 0; --tone-fill: transparent; }
+  .muted { color: var(--text-low); }
+  main { flex: 1; display: grid; grid-template-columns: 370px 1fr; min-height: 0; }
+  aside {
+    display: flex; flex-direction: column; gap: 16px; padding: 14px;
+    overflow-y: auto; background: rgba(7, 17, 26, 0.9); border-right: 1px solid var(--line);
+  }
+  .tag { font-size: 11px; letter-spacing: 3px; text-transform: uppercase; color: var(--accent); }
+  .tag.crit { color: var(--crit); }
+  .head .name { font-size: 22px; color: var(--text-hi); text-shadow: 0 0 14px var(--glow); margin: 2px 0; }
+  h3 {
+    margin: 0 0 8px; font-size: 11px; font-weight: 400; letter-spacing: 3px; text-transform: uppercase;
+    color: var(--text-low); display: flex; align-items: center; gap: 8px;
+  }
+  h3::after { content: ''; flex: 1; height: 1px; background: var(--line); }
   .buttons { display: flex; flex-wrap: wrap; gap: 6px; }
-  .mini { padding: 1px 7px; font-size: 12px; }
+  .mini { padding: 2px 8px; font-size: 11px; letter-spacing: 0.5px; --cut: 5px; }
   .filter { width: 100%; margin-bottom: 6px; }
   table { width: 100%; border-collapse: collapse; }
-  th { text-align: left; font-weight: 500; color: var(--muted); cursor: pointer; padding: 4px; border-bottom: 1px solid var(--line); user-select: none; }
-  td { padding: 4px; border-bottom: 1px solid #1f2530; white-space: nowrap; }
+  th {
+    text-align: left; font-weight: 400; font-size: 11px; letter-spacing: 1.5px; text-transform: uppercase;
+    color: var(--text-low); cursor: pointer; padding: 4px; border-bottom: 1px solid var(--line); user-select: none;
+  }
+  td { padding: 5px 4px; border-bottom: 1px solid rgba(29, 52, 70, 0.5); white-space: nowrap; color: var(--text-hi); }
   td.ops { display: flex; gap: 3px; justify-content: flex-end; }
-  .pill { padding: 1px 7px; border-radius: 10px; font-size: 11px; background: #30363d; }
-  .pill.ok { background: #1a3d24; color: #7ee787; }
-  .pill.warn { background: #3d3214; color: #e3b341; }
-  .pill.bad { background: #4a1e1e; color: #ffa198; }
-  .site { display: flex; gap: 8px; align-items: center; padding: 3px 0; }
+  .pill { padding: 1px 8px; font-size: 10px; letter-spacing: 1px; text-transform: uppercase; border: 1px solid var(--line-strong); color: var(--text-low); }
+  .pill.ok { border-color: rgba(87, 212, 154, 0.4); background: var(--ok-fill); color: var(--ok); }
+  .pill.warn { border-color: var(--warn-line); background: var(--warn-fill); color: var(--warn); }
+  .pill.bad { border-color: var(--crit-line); background: var(--crit-fill); color: var(--crit); }
+  .site { display: flex; gap: 8px; align-items: center; padding: 3px 0; color: var(--text-hi); }
   .site span:first-child { flex: 1; }
-  .err { color: var(--danger); white-space: pre-wrap; }
-  footer { margin-top: auto; display: flex; flex-direction: column; gap: 6px; }
-  footer input { width: 100%; }
-  .link { background: none; border: none; padding: 0; color: var(--muted); text-align: left; word-break: break-all; }
-  .link:hover { color: var(--text); }
-  .row { display: flex; gap: 6px; }
+  .err { color: var(--crit); white-space: pre-wrap; }
+  .foot { margin-top: auto; }
+  .link { background: none; border: none; padding: 0; clip-path: none; color: var(--text-low); text-align: left; text-transform: none; letter-spacing: 0.3px; font-size: 12px; }
+  .link:hover:not(:disabled) { color: var(--text-hi); background: none; }
+  .row { display: flex; gap: 8px; }
+  .row.end { justify-content: flex-end; }
   .empty { margin-top: 30%; text-align: center; }
   .console { display: flex; flex-direction: column; min-width: 0; }
-  .subtabs { display: flex; gap: 2px; padding: 4px 8px 0; background: var(--bg); border-bottom: 1px solid var(--line); }
-  .sub { display: flex; align-items: center; gap: 2px; padding: 4px 10px; border-radius: 6px 6px 0 0; }
-  .sub.on { background: var(--panel-2); }
-  .sub .link { color: var(--text); }
-  .x { background: none; border: none; padding: 0 2px; color: var(--muted); }
+  .subtabs { display: flex; gap: 2px; padding: 6px 10px 0; background: var(--ground); border-bottom: 1px solid var(--line); overflow-x: auto; }
+  .sub { display: flex; align-items: center; gap: 4px; padding: 5px 12px; border: 1px solid transparent; border-bottom: none; }
+  .sub.on { background: var(--surface-1); border-color: var(--line); }
+  .sub.on .link { color: var(--text-hi); }
+  .sub.agent.on { border-color: var(--accent-dim); }
+  .mark { font-size: 10px; letter-spacing: 2px; text-transform: uppercase; color: var(--accent); margin-right: 6px; }
+  .x { background: none; border: none; padding: 0 2px; clip-path: none; color: var(--text-low); letter-spacing: 0; }
+  .x:hover:not(:disabled) { color: var(--crit); background: none; }
   .screen { flex: 1; position: relative; min-height: 0; }
-  .modal { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.55); display: grid; place-items: center; z-index: 10; }
-  .card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 18px; width: 420px; display: flex; flex-direction: column; gap: 10px; }
-  .card h2 { margin: 0 0 4px; font-size: 15px; }
-  pre { margin: 0; padding: 10px; background: var(--bg); border-radius: 6px; white-space: pre-wrap; word-break: break-all; font-size: 12px; }
+  .toast {
+    position: fixed; right: 16px; bottom: 16px; max-width: 460px; z-index: 30; padding: 10px 14px;
+    background: var(--surface-1); border: 1px solid var(--warn-line); color: var(--text-hi); font-family: var(--mono); font-size: 12px;
+  }
+  .modal { position: fixed; inset: 0; background: rgba(1, 4, 7, 0.72); display: grid; place-items: center; z-index: 10; }
+  .modal.top { z-index: 20; }
+  .card {
+    --cut: 16px;
+    position: relative; width: 440px; display: flex; flex-direction: column; gap: 12px; padding: 20px;
+    background: var(--surface-1); border: 1px solid var(--line-strong);
+    clip-path: polygon(var(--cut) 0, 100% 0, 100% calc(100% - var(--cut)), calc(100% - var(--cut)) 100%, 0 100%, 0 var(--cut));
+  }
+  .card::after {
+    content: ''; position: absolute; inset: 5px; pointer-events: none;
+    --b: 14px; --c: var(--accent);
+    background:
+      linear-gradient(var(--c), var(--c)) top right / var(--b) 1px no-repeat,
+      linear-gradient(var(--c), var(--c)) top right / 1px var(--b) no-repeat,
+      linear-gradient(var(--c), var(--c)) bottom left / var(--b) 1px no-repeat,
+      linear-gradient(var(--c), var(--c)) bottom left / 1px var(--b) no-repeat;
+    opacity: 0.8;
+  }
+  .card.wide { width: 520px; }
+  .danger-card { border-color: var(--crit-line); }
+  .danger-card::after { --c: var(--crit); }
+  .card h2 { margin: 0; font-size: 18px; font-weight: 400; color: var(--text-hi); }
+  .kv { display: flex; justify-content: space-between; gap: 12px; font-size: 12px; }
+  .kv span:first-child { color: var(--text-low); letter-spacing: 1px; text-transform: uppercase; font-size: 11px; }
+  .kv span:last-child { text-align: right; word-break: break-all; }
+  .okText { color: var(--ok); }
+  .badText { color: var(--crit); }
+  .warnText { color: var(--warn); }
+  .warnbox { padding: 10px 12px; border: 1px solid var(--warn-line); background: var(--warn-fill); color: #f3dcae; line-height: 1.45; }
+  .field { display: flex; flex-direction: column; gap: 4px; }
+  .field span { font-size: 11px; letter-spacing: 1.5px; text-transform: uppercase; color: var(--text-low); }
+  pre { margin: 0; padding: 10px; background: var(--ground); border: 1px solid var(--line); white-space: pre-wrap; word-break: break-all; font-size: 12px; font-family: var(--mono); color: var(--text-hi); }
 </style>

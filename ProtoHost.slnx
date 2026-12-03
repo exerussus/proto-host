@@ -1,8 +1,5 @@
 <Solution>
   <Folder Name="/src/">
-    <Project Path="src/ProtoHost.Contracts/ProtoHost.Contracts.csproj" />
-    <Project Path="src/ProtoHost/ProtoHost.csproj" />
-    <Project Path="src/Ph/Ph.csproj" />
     <Project Path="src/ProtoHost.Module.Sdk/ProtoHost.Module.Sdk.csproj" />
   </Folder>
   <Folder Name="/modules/">

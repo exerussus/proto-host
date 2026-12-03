@@ -123,7 +123,14 @@ pub fn ssh_args(target: &str) -> Vec<String> {
 
 fn send_ssh(target: &str, req: Request) -> Result<Response> {
     let program = ssh_program();
-    let mut child = Command::new(&program)
+    let mut cmd = Command::new(&program);
+    // без окна консоли: ph могут вызывать окна без консоли (Deck), тогда ssh открыл бы своё
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = cmd
         .args(ssh_args(target))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

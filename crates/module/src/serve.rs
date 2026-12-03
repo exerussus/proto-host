@@ -1,4 +1,4 @@
-use crate::Proto;
+use crate::Context;
 use axum::extract::Request;
 use axum::http::{HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
@@ -7,11 +7,17 @@ use axum::Router;
 
 /// Запустить модуль: на 127.0.0.1:PROTO_PORT под хостом, на localhost:5100 локально. CORS для любого источника
 /// (клиенты — игры и страницы с разных адресов; доступ — по токену, а не по cookie). Остановка по SIGTERM.
-pub async fn serve(app: Router, proto: &Proto) -> std::io::Result<()> {
+#[cfg(feature = "sqlite")]
+pub async fn serve(app: Router, proto: &crate::Proto) -> std::io::Result<()> {
+    serve_on(app, &proto.ctx).await
+}
+
+/// То же без базы: модулю хватает окружения хоста.
+pub async fn serve_on(app: Router, ctx: &Context) -> std::io::Result<()> {
     let app = app.layer(axum::middleware::from_fn(cors));
-    let addr = if proto.ctx.hosted { ("127.0.0.1", proto.ctx.port) } else { ("localhost", proto.ctx.port) };
+    let addr = if ctx.hosted { ("127.0.0.1", ctx.port) } else { ("localhost", ctx.port) };
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    eprintln!("модуль {} слушает {}", proto.ctx.module, listener.local_addr()?);
+    eprintln!("модуль {} слушает {}", ctx.module, listener.local_addr()?);
     axum::serve(listener, app).with_graceful_shutdown(shutdown()).await
 }
 

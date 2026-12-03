@@ -15,23 +15,33 @@
 //! }
 //! ```
 
+#[cfg(feature = "sqlite")]
 mod auth;
 mod context;
+#[cfg(feature = "sqlite")]
 mod db;
+#[cfg(feature = "sqlite")]
 mod kv;
 mod serve;
 mod tokens;
 
+#[cfg(feature = "sqlite")]
 pub use auth::Player;
 pub use context::Context;
+#[cfg(feature = "sqlite")]
 pub use db::Db;
+#[cfg(feature = "sqlite")]
 pub use kv::{Kv, GLOBAL, MAX_VALUE_BYTES};
+#[cfg(feature = "sqlite")]
 pub use serve::serve;
+pub use serve::serve_on;
 pub use tokens::Tokens;
 
+#[cfg(feature = "sqlite")]
 use std::sync::Arc;
 
 /// Всё общее модуля: окружение, база, ключ-значение, токены. Дёшево клонируется (состояние axum).
+#[cfg(feature = "sqlite")]
 #[derive(Clone)]
 pub struct Proto {
     pub ctx: Arc<Context>,
@@ -40,6 +50,7 @@ pub struct Proto {
     pub tokens: Arc<Tokens>,
 }
 
+#[cfg(feature = "sqlite")]
 impl Proto {
     pub fn from_env() -> std::io::Result<Proto> {
         Proto::new(Context::from_env())

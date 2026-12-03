@@ -125,6 +125,10 @@ proto_module::serve(app, &proto).await            // 127.0.0.1:PROTO_PORT, CORS,
 
 Сборка для сервера: `cargo build --release --target x86_64-unknown-linux-musl -p <модуль>`.
 
+Модулю без базы хватает окружения: `proto-module = { …, default-features = false }` (без SQLite и компилятора C),
+`Context::from_env()` и `proto_module::serve_on(app, &ctx)`. Такой модуль собирается под сервер с любой машины,
+в том числе с Windows: в `.cargo/config.toml` модуля — `[target.x86_64-unknown-linux-musl] linker = "rust-lld"`.
+
 **.NET** (`src/ProtoHost.Module.Sdk`, пример — `samples/Echo`): `dotnet publish -c Release -r linux-x64 --self-contained
 -p:PublishSingleFile=true -o out`. База, ключ-значение и токены игроков у SDK одинаковые: модуль можно переписать
 с одного языка на другой, не разлогинив игроков.

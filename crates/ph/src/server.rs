@@ -312,6 +312,7 @@ pub fn agent(args: Vec<String>) -> Result<()> {
         config_path: deck_path(&ph),
         ph: std::env::current_exe()?,
         confirm: Arc::new(ConsoleConfirm(Mutex::new(()))),
+        observer: None,
     };
     let server =
         efc_core::server::Server::start(cfg, Arc::new(agent)).map_err(|e| PhError::new(format!("канал efc: {e:?}")))?;

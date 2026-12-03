@@ -1,34 +1,78 @@
+/* HUD-стиль: глубокий тёмный фон, тонкие линии, циановый акцент, скошенные углы, капс с разрядкой. */
 :root {
-  --bg: #0d1117;
-  --panel: #161b22;
-  --panel-2: #1c2230;
-  --line: #2a3140;
-  --text: #e6edf3;
-  --muted: #8b949e;
-  --accent: #388bfd;
-  --ok: #3fb950;
-  --warn: #d29922;
-  --danger: #f85149;
-  --radius: 8px;
+  --ground: rgb(3, 8, 13);
+  --surface-1: rgb(7, 17, 26);
+  --surface-2: rgb(12, 26, 38);
+  --line: rgb(29, 52, 70);
+  --line-strong: rgb(44, 77, 102);
+  --text-hi: rgb(219, 232, 239);
+  --text-mid: rgb(167, 188, 200);
+  --text-low: rgb(120, 145, 161);
+  --accent: rgb(60, 195, 224);
+  --accent-dim: rgb(43, 127, 152);
+  --accent-fill: rgba(60, 195, 224, 0.08);
+  --glow: rgba(60, 195, 224, 0.45);
+  --ok: rgb(87, 212, 154);
+  --ok-fill: rgba(87, 212, 154, 0.1);
+  --warn: rgb(242, 179, 61);
+  --warn-line: rgb(122, 92, 34);
+  --warn-fill: rgba(242, 179, 61, 0.1);
+  --crit: rgb(255, 106, 88);
+  --crit-line: rgb(126, 48, 41);
+  --crit-fill: rgba(255, 106, 88, 0.1);
+  --cut: 8px;
+  --mono: 'Cascadia Mono', 'JetBrains Mono', Consolas, 'DejaVu Sans Mono', monospace;
   font-family: 'Segoe UI', system-ui, sans-serif;
   font-size: 13px;
-  color: var(--text);
-  background: var(--bg);
+  color: var(--text-mid);
+  background: var(--ground);
+  color-scheme: dark;
 }
 * { box-sizing: border-box; }
 html, body, #app { margin: 0; height: 100%; overflow: hidden; }
-button {
-  font: inherit; color: var(--text); background: var(--panel-2); border: 1px solid var(--line);
-  border-radius: 6px; padding: 5px 10px; cursor: pointer;
+body::before {
+  content: '';
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background-image:
+    linear-gradient(rgba(60, 195, 224, 0.035) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(60, 195, 224, 0.035) 1px, transparent 1px);
+  background-size: 32px 32px;
 }
-button:hover { border-color: var(--accent); }
-button:disabled { opacity: 0.5; cursor: default; }
-button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-button.change { border-color: #3a4a66; }
-button.danger { border-color: #6e2b2b; color: #ffb3ae; }
-button.danger:hover { border-color: var(--danger); }
+button {
+  --tone: var(--text-mid);
+  --tone-line: var(--line-strong);
+  --tone-fill: var(--surface-1);
+  position: relative;
+  font: inherit;
+  font-size: 12px;
+  letter-spacing: 1.2px;
+  text-transform: uppercase;
+  color: var(--text-hi);
+  background: var(--tone-fill);
+  border: 1px solid var(--tone-line);
+  padding: 6px 12px;
+  cursor: pointer;
+  clip-path: polygon(var(--cut) 0, 100% 0, 100% calc(100% - var(--cut)), calc(100% - var(--cut)) 100%, 0 100%, 0 var(--cut));
+  transition: border-color 120ms linear, background-color 120ms linear;
+}
+button:hover:not(:disabled) { border-color: var(--tone, var(--accent)); background: var(--accent-fill); }
+button:disabled { opacity: 0.45; cursor: default; }
+button.primary { --tone: var(--accent); --tone-line: var(--accent-dim); --tone-fill: var(--accent-fill); }
+button.change { --tone: var(--accent); --tone-line: var(--line-strong); }
+button.danger { --tone: var(--crit); --tone-line: var(--crit-line); --tone-fill: var(--crit-fill); color: #ffd4cf; }
+button.warn { --tone: var(--warn); --tone-line: var(--warn-line); --tone-fill: var(--warn-fill); color: #ffe7b8; }
 input, select {
-  font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line);
-  border-radius: 6px; padding: 5px 8px;
+  font: inherit;
+  color: var(--text-hi);
+  background: var(--ground);
+  border: 1px solid var(--line-strong);
+  padding: 6px 8px;
 }
 input:focus, select:focus { outline: none; border-color: var(--accent); }
+:focus-visible { outline: 1px solid var(--accent); outline-offset: 2px; }
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-thumb { background: var(--line-strong); }
+::-webkit-scrollbar-track { background: transparent; }
