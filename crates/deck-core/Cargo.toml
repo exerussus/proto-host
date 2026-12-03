@@ -1,0 +1,13 @@
+[package]
+name = "deck-core"
+description = "Ядро Deck: серверы, ssh, рецепты, наборы действий, канал для агентов"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[dependencies]
+protohost-contracts.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+efc-core.workspace = true

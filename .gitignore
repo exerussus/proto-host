@@ -5,3 +5,6 @@ out/
 .idea/
 *.user
 data/
+/target/
+/.vendor/
+/.cargo/

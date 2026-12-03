@@ -1,0 +1,262 @@
+//! Запросы к хосту. Unix-сокет (через `ssh <сервер> protohost api`) — доверенный, ключ не нужен.
+//! TCP 127.0.0.1:<listenPort> (за Caddy) — /healthz, проверка домена и админ-API по ключу, как у прежнего хоста.
+
+use crate::error::{HostError, HostResult};
+use crate::selfupdate;
+use crate::supervisor::{rand_suffix, Supervisor};
+use crate::web::{self, Resp};
+use crate::{config, files};
+use hyper::body::Incoming;
+use hyper::{Method, Request};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+const MAX_UPLOAD: u64 = 1 << 30;
+const MAX_JSON: usize = 1 << 20;
+
+pub struct App {
+    pub sup: Arc<Supervisor>,
+    pub shutdown: Arc<tokio::sync::Notify>,
+}
+
+impl App {
+    pub async fn handle(self: Arc<Self>, req: Request<Incoming>, trusted: bool) -> Resp {
+        let path = req.uri().path().to_string();
+        if trusted {
+            return match path.strip_prefix("/admin") {
+                Some(rest) if rest.is_empty() || rest.starts_with('/') => self.admin(req, rest.to_string()).await,
+                _ => web::error(&HostError::not_found("нет такого адреса")),
+            };
+        }
+        match (req.method(), path.as_str()) {
+            (&Method::GET, "/") => web::text(200, format!("proto-host   {}", self.sup.env.config.public_url())),
+            (&Method::GET, "/healthz") => web::text(200, "ok"),
+            // для конфигурации Caddy прежнего хоста (on_demand_tls): 200 — домен наш
+            (&Method::GET, "/internal/tls-ask") => {
+                let domain = web::query(&req, "domain").unwrap_or_default();
+                web::empty(if self.sup.is_known_domain(&domain) { 200 } else { 404 })
+            }
+            _ if path.starts_with("/_sites/") => self.site_public(req, path).await,
+            _ => match path.strip_prefix("/admin") {
+                Some(rest) if (rest.is_empty() || rest.starts_with('/')) && self.sup.env.config.admin_http => {
+                    if !self.key_ok(&req) {
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                        return web::error(&HostError {
+                            status: 401, message: "неверный админ-ключ".into()
+                        });
+                    }
+                    self.admin(req, rest.to_string()).await
+                }
+                _ => web::error(&HostError::not_found("нет такого адреса")),
+            },
+        }
+    }
+
+    /// Ключ сверяется с хешем из host.json при каждом запросе: смена ключа действует без перезапуска.
+    fn key_ok(&self, req: &Request<Incoming>) -> bool {
+        let header = req.headers().get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("");
+        let key = header.strip_prefix("Bearer ").unwrap_or("").trim();
+        let hash = files::read_json::<config::HostConfig>(&self.sup.env.paths.config())
+            .ok()
+            .flatten()
+            .map(|c| c.admin_key_hash)
+            .unwrap_or_default();
+        config::check_admin_key(key, &hash)
+    }
+
+    async fn admin(self: Arc<Self>, req: Request<Incoming>, rest: String) -> Resp {
+        match self.route(req, &rest).await {
+            Ok(r) => r,
+            Err(e) => web::error(&e),
+        }
+    }
+
+    async fn route(&self, req: Request<Incoming>, rest: &str) -> HostResult<Resp> {
+        let sup = &self.sup;
+        let parts: Vec<&str> = rest.trim_start_matches('/').split('/').collect();
+        let method = req.method().clone();
+        match (method, parts.as_slice()) {
+            (Method::GET, ["status"]) => Ok(web::json(200, &sup.status())),
+            (Method::GET, ["routes"]) => {
+                let (config, pending) = sup.caddy_state();
+                Ok(web::json(
+                    200,
+                    &serde_json::json!({ "loaded": pending.is_none(), "problem": pending, "caddy": config }),
+                ))
+            }
+            (Method::POST, ["modules", id, "deploy"]) => {
+                let zip = self.upload(req).await?;
+                let r = sup.deploy(id, &zip).await;
+                files::remove_file_quiet(&zip);
+                Ok(web::json(200, &r?))
+            }
+            (Method::POST, ["modules", id, "on"]) => Ok(web::json(200, &sup.set_enabled(id, true).await?)),
+            (Method::POST, ["modules", id, "off"]) => Ok(web::json(200, &sup.set_enabled(id, false).await?)),
+            (Method::POST, ["modules", id, "restart"]) => Ok(web::json(200, &sup.restart(id).await?)),
+            (Method::POST, ["modules", id, "rollback"]) => Ok(web::json(200, &sup.rollback(id).await?)),
+            (Method::DELETE, ["modules", id]) => {
+                sup.remove(id).await?;
+                Ok(web::json(200, &serde_json::json!({ "ok": true })))
+            }
+            (Method::GET, ["modules", id, "logs"]) => {
+                let lines = web::query(&req, "lines").and_then(|v| v.parse().ok()).unwrap_or(200);
+                Ok(web::text(200, sup.get(id)?.log.tail(lines)))
+            }
+            (Method::PUT, ["modules", id, "domains"]) => {
+                let domains: Vec<String> = self.json_body(req).await?;
+                Ok(web::json(200, &sup.set_domains(id, domains).await?))
+            }
+            (Method::GET, ["modules", id, "secrets"]) => Ok(web::json(200, &sup.secret_names(id)?)),
+            (Method::PUT, ["modules", id, "secrets"]) => {
+                let changes: BTreeMap<String, String> = self.json_body(req).await?;
+                Ok(web::json(200, &sup.set_secrets(id, changes).await?))
+            }
+            (Method::GET, ["modules", id, "backup"]) => {
+                let file = sup.create_backup_file(id).await?;
+                web::file(file, "application/zip", true).await
+            }
+            (Method::GET, ["modules", id, "backups"]) => {
+                sup.get(id)?;
+                Ok(web::json(200, &sup.backups(id)?))
+            }
+            (Method::GET, ["modules", id, "backups", name]) => {
+                sup.get(id)?;
+                let f = sup.nightly_file(id, name)?;
+                web::file(f, "application/zip", false).await
+            }
+            (Method::POST, ["modules", id, "restore"]) => {
+                sup.get(id)?;
+                match web::query(&req, "from") {
+                    Some(name) => {
+                        let f = sup.nightly_file(id, &name)?;
+                        Ok(web::json(200, &sup.restore(id, &f).await?))
+                    }
+                    None => {
+                        let zip = self.upload(req).await?;
+                        let r = sup.restore(id, &zip).await;
+                        files::remove_file_quiet(&zip);
+                        Ok(web::json(200, &r?))
+                    }
+                }
+            }
+            (Method::GET, ["sites"]) => {
+                let list: Vec<_> = sup.sites.ids().iter().filter_map(|id| sup.sites.status(id).ok()).collect();
+                Ok(web::json(200, &list))
+            }
+            (Method::GET, ["sites", id]) => Ok(web::json(200, &sup.sites.status(id)?)),
+            (Method::POST, ["sites", id, "plan"]) => {
+                let plan = self.json_body(req).await?;
+                Ok(web::json(200, &sup.sites.plan(id, plan, "admin")?))
+            }
+            (Method::POST, ["sites", id, "upload", upload]) => self.site_upload(req, id, upload).await,
+            (Method::POST, ["sites", id, "commit", upload]) => Ok(web::json(200, &sup.site_commit(id, upload).await?)),
+            (Method::POST, ["sites", id, "rollback"]) => {
+                let to = web::query(&req, "to").and_then(|v| v.parse().ok());
+                Ok(web::json(200, &sup.site_rollback(id, to).await?))
+            }
+            (Method::PUT, ["sites", id, "domains"]) => {
+                #[derive(serde::Deserialize)]
+                struct Body {
+                    #[serde(default)]
+                    domains: Vec<String>,
+                    #[serde(default)]
+                    aliases: Vec<String>,
+                }
+                let b: Body = self.json_body(req).await?;
+                Ok(web::json(200, &sup.site_domains(id, b.domains, b.aliases).await?))
+            }
+            (Method::PUT, ["sites", id, "routes"]) => {
+                let routes = self.json_body(req).await?;
+                Ok(web::json(200, &sup.site_routes(id, routes).await?))
+            }
+            (Method::POST, ["sites", id, "keys"]) => {
+                #[derive(serde::Deserialize)]
+                struct Body {
+                    name: String,
+                }
+                let b: Body = self.json_body(req).await?;
+                let key = sup.sites.new_key(id, &b.name)?;
+                Ok(web::json(200, &serde_json::json!({ "name": b.name, "key": key })))
+            }
+            (Method::DELETE, ["sites", id, "keys", name]) => {
+                sup.sites.revoke_key(id, name)?;
+                Ok(web::json(200, &sup.sites.status(id)?))
+            }
+            (Method::GET, ["sites", id, "download"]) => {
+                let file = sup.sites.download(id)?;
+                web::file(file, "application/zip", true).await
+            }
+            (Method::DELETE, ["sites", id]) => {
+                sup.site_remove(id).await?;
+                Ok(web::json(200, &serde_json::json!({ "ok": true })))
+            }
+            (Method::POST, ["self-update"]) => {
+                let zip = self.upload(req).await?;
+                let r = selfupdate::apply(&zip).await;
+                files::remove_file_quiet(&zip);
+                let release = r?;
+                let shutdown = self.shutdown.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                    shutdown.notify_one();
+                });
+                Ok(web::json(200, &serde_json::json!({ "ok": true, "release": release })))
+            }
+            _ => Err(HostError::not_found("нет такого адреса")),
+        }
+    }
+
+    async fn site_upload(&self, req: Request<Incoming>, id: &str, upload: &str) -> HostResult<Resp> {
+        let zip = self.upload(req).await?;
+        let sup = self.sup.clone();
+        let (id, upload, path) = (id.to_string(), upload.to_string(), zip.clone());
+        // проверка по SHA-256 и сжатие — не в потоке обработки запросов
+        let stored = tokio::task::spawn_blocking(move || sup.sites.pack(&id, &upload, &path))
+            .await
+            .map_err(|e| HostError::internal(e.to_string()));
+        files::remove_file_quiet(&zip);
+        Ok(web::json(200, &serde_json::json!({ "stored": stored?? })))
+    }
+
+    /// Публикация по ключу сайта (для тех, у кого нет ssh): /_sites/<id>/plan|upload/<u>|commit/<u>, GET /_sites/<id>.
+    async fn site_public(self: Arc<Self>, req: Request<Incoming>, path: String) -> Resp {
+        let parts: Vec<String> = path.trim_start_matches("/_sites/").split('/').map(str::to_string).collect();
+        let id = parts.first().cloned().unwrap_or_default();
+        let header = req.headers().get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+        let key = header.strip_prefix("Bearer ").unwrap_or("").trim().to_string();
+        let Some(by) = self.sup.sites.check_key(&id, &key) else {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            return web::error(&HostError { status: 401, message: "неверный ключ сайта".into() });
+        };
+        let sup = &self.sup;
+        let rest: Vec<&str> = parts.iter().skip(1).map(String::as_str).collect();
+        let result: HostResult<Resp> = match (req.method().clone(), rest.as_slice()) {
+            (Method::GET, []) => sup.sites.status(&id).map(|mut s| {
+                s.keys.clear();
+                web::json(200, &s)
+            }),
+            (Method::POST, ["plan"]) => match self.json_body(req).await {
+                Ok(plan) => sup.sites.plan(&id, plan, &by).map(|a| web::json(200, &a)),
+                Err(e) => Err(e),
+            },
+            (Method::POST, ["upload", upload]) => self.site_upload(req, &id, upload).await,
+            (Method::POST, ["commit", upload]) => sup.site_commit(&id, upload).await.map(|mut s| {
+                s.keys.clear();
+                web::json(200, &s)
+            }),
+            _ => Err(HostError::not_found("нет такого адреса")),
+        };
+        result.unwrap_or_else(|e| web::error(&e))
+    }
+
+    async fn upload(&self, req: Request<Incoming>) -> HostResult<std::path::PathBuf> {
+        let path = self.sup.env.paths.incoming().join(format!("upload-{}.zip", rand_suffix()));
+        web::save_body(req.into_body(), &path, MAX_UPLOAD).await?;
+        Ok(path)
+    }
+
+    async fn json_body<T: serde::de::DeserializeOwned>(&self, req: Request<Incoming>) -> HostResult<T> {
+        let bytes = web::read_body(req.into_body(), MAX_JSON).await?;
+        serde_json::from_slice(&bytes).map_err(|e| HostError::bad(format!("неверный JSON: {e}")))
+    }
+}

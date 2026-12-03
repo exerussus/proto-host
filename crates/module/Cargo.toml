@@ -1,0 +1,18 @@
+[package]
+name = "proto-module"
+description = "SDK модуля proto-host на Rust: окружение хоста, SQLite, ключ-значение, токены игроков"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+base64.workspace = true
+rand.workspace = true
+tokio.workspace = true
+axum.workspace = true
+rusqlite.workspace = true

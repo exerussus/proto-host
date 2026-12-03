@@ -1,0 +1,27 @@
+[package]
+name = "protohost"
+description = "Хост proto-host: запуск модулей, маршруты Caddy, сайты, бэкапы, админ-API"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "protohost"
+path = "src/main.rs"
+
+[dependencies]
+protohost-contracts.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+base64.workspace = true
+rand.workspace = true
+libc.workspace = true
+bytes.workspace = true
+zip.workspace = true
+flate2.workspace = true
+tokio.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true

@@ -1,0 +1,17 @@
+[package]
+name = "echo-rs"
+description = "Минимальный модуль на Rust: вход, ключ-значение, эхо"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish = false
+
+[[bin]]
+name = "echo-rs"
+path = "src/main.rs"
+
+[dependencies]
+proto-module.workspace = true
+tokio.workspace = true
+axum.workspace = true
