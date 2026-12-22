@@ -533,7 +533,7 @@ dependencies = [
 
 [[package]]
 name = "deck"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "base64 0.22.1",
  "deck-core",
@@ -547,7 +547,7 @@ dependencies = [
 
 [[package]]
 name = "deck-core"
-version = "1.0.0-alpha.3"
+version = "1.0.0-alpha.5"
 dependencies = [
  "efc-core",
  "libc",
@@ -2283,7 +2283,7 @@ dependencies = [
 
 [[package]]
 name = "protohost-contracts"
-version = "1.0.0-alpha.3"
+version = "1.0.0-alpha.5"
 dependencies = [
  "serde",
  "serde_json",
