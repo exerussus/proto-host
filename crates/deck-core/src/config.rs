@@ -72,7 +72,7 @@ pub fn default_path() -> PathBuf {
     config_dir().join("proto-host").join("deck.json")
 }
 
-fn config_dir() -> PathBuf {
+pub(crate) fn config_dir() -> PathBuf {
     #[cfg(windows)]
     {
         if let Some(p) = std::env::var_os("APPDATA").filter(|p| !p.is_empty()) {
@@ -104,9 +104,17 @@ impl DeckConfig {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, &self.path).map_err(|e| format!("{}: {e}", self.path.display()))
+        crate::lock::replace_file(&self.path, text.as_bytes(), false)
+    }
+
+    /// Изменить файл под замком: перечитать, поправить, записать. Правки, сделанные другими программами, пока
+    /// шёл рецепт или вводился пароль, не теряются.
+    pub fn update<T>(path: &Path, f: impl FnOnce(&mut DeckConfig) -> Result<T, String>) -> Result<T, String> {
+        let _lock = crate::lock::FileLock::acquire(path)?;
+        let mut c = DeckConfig::load(path)?;
+        let out = f(&mut c)?;
+        c.save()?;
+        Ok(out)
     }
 
     pub fn dir(&self) -> PathBuf {
@@ -114,6 +122,10 @@ impl DeckConfig {
     }
 
     pub fn server(&self, name: &str) -> Result<&Server, String> {
+        // имя уходит в командную строку ssh: `-oProxyCommand=…` вместо имени запустил бы программу на этом ПК
+        if !is_valid_name(name) {
+            return Err(format!("имя сервера «{name}»: латиница в нижнем регистре, цифры и дефис"));
+        }
         self.servers
             .iter()
             .find(|s| s.name == name)

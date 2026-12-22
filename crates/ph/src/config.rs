@@ -39,11 +39,10 @@ pub struct PhConfig {
     /// Путь к deck.json (описание серверов для ph server и Deck); пусто — по умолчанию.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub deck: String,
-    /// Совместимость: инструменты, написанные под прежний ph, читают `server` и `key` напрямую.
-    /// Пишутся для текущего профиля по HTTPS; уйдут, когда эти инструменты перейдут на вызов ph.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    /// Прежний формат: только чтение, при первой же записи уходит. Ключ здесь лежал открытым текстом.
+    #[serde(default, skip_serializing)]
     pub server: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(default, skip_serializing)]
     pub key: String,
 }
 
@@ -89,26 +88,23 @@ impl PhConfig {
         Ok(config)
     }
 
-    pub fn save(&mut self) -> Result<()> {
-        self.refresh_legacy()?;
+    /// Изменить ph.json под замком: перечитать, поправить, записать. Команды, запущенные рядом, не затирают
+    /// профили друг друга.
+    pub fn update<T>(f: impl FnOnce(&mut PhConfig) -> Result<T>) -> Result<T> {
         let path = file_path();
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let text = serde_json::to_string_pretty(self).map_err(|e| PhError::new(e.to_string()))?;
-        write_private(&path, text.as_bytes())
+        let _lock = deck_core::lock::FileLock::acquire(&path).map_err(PhError::new)?;
+        let mut c = PhConfig::load()?;
+        let out = f(&mut c)?;
+        let text = serde_json::to_string_pretty(&c).map_err(|e| PhError::new(e.to_string()))?;
+        deck_core::lock::replace_file(&path, text.as_bytes(), true).map_err(PhError::new)?;
+        Ok(out)
     }
 
-    fn refresh_legacy(&mut self) -> Result<()> {
-        self.server.clear();
-        self.key.clear();
-        if let Some(p) = self.profiles.get(&self.current) {
-            if p.ssh.is_empty() && !p.url.is_empty() {
-                self.server = p.url.clone();
-                self.key = protect::unprotect(&p.key)?;
-            }
+    /// Убрать открытый ключ прежнего формата. Не вышло (файл занят) — уйдёт в другой раз.
+    pub fn drop_plain_key() {
+        if PhConfig::load().is_ok_and(|c| !c.key.is_empty()) {
+            let _ = PhConfig::update(|_| Ok(()));
         }
-        Ok(())
     }
 
     /// Профиль по имени (`-s`) или текущий.
@@ -125,26 +121,4 @@ impl PhConfig {
             None => Err(PhError::new(format!("нет сервера «{name}» (список: ph profiles)"))),
         }
     }
-}
-
-#[cfg(unix)]
-fn write_private(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let tmp = path.with_extension("json.tmp");
-    {
-        let mut f = std::fs::OpenOptions::new().create(true).write(true).truncate(true).mode(0o600).open(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-    }
-    std::fs::rename(&tmp, path)?;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn write_private(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
 }

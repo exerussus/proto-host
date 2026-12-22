@@ -1,14 +1,14 @@
 //! `ph site …` — сайты: публикация, релизы, домены, пути к модулям, ключи публикации.
 
 use crate::api::{typed, Api};
-use crate::commands::Global;
+use crate::commands::{only_flags, take_option, Global};
 use crate::error::{PhError, Result};
 use crate::http::Body;
 use crate::{fail, print};
 use protohost_contracts::{is_valid_id, PlanAnswer, PublishFile, PublishPlan, SiteRoute, SiteStatus, ID_RULE};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 pub const HELP: &str = "\
@@ -27,22 +27,30 @@ pub const HELP: &str = "\
 В корне папки можно положить proto-site.json: { \"spa\": true, \"csp\": \"…\", \"headers\": {…}, \"redirects\": [{ \"from\": \"/a\", \"to\": \"/b\" }] }
 ";
 
-pub fn run(g: &Global, api: Option<&Api>, mut args: Vec<String>) -> Result<()> {
+pub fn run(g: &Global, api: &dyn Fn() -> Result<Api>, mut args: Vec<String>) -> Result<()> {
     if args.is_empty() || matches!(args[0].as_str(), "help" | "-h" | "--help") {
         print!("{HELP}");
         return Ok(());
     }
     let sub = args.remove(0);
+    only_flags(
+        &args,
+        match sub.as_str() {
+            "publish" => &["--add", "--key=", "--url="],
+            "domain" | "alias" | "route" => &["--remove"],
+            _ => &[],
+        },
+    )?;
     // публикация по ключу сайта — без профиля сервера
-    if sub == "publish" && args.iter().any(|a| a == "--key") {
-        let key = take(&mut args, "--key")?.unwrap_or_default();
-        let Some(url) = take(&mut args, "--url")? else { fail!("с --key нужен --url <адрес хоста>") };
-        let api = Api::https(&url, &key)?;
-        return publish(g, &api, args, true);
+    if sub == "publish" {
+        match (take_option(&mut args, "--key")?, take_option(&mut args, "--url")?) {
+            (Some(key), Some(url)) => return publish(g, &Api::https(&url, &key)?, args, true),
+            (None, None) => {}
+            (Some(_), None) => fail!("с --key нужен --url <адрес хоста>"),
+            (None, Some(_)) => fail!("--url — только вместе с --key; сервер выбирается через -s <имя>"),
+        }
     }
-    let Some(api) = api else {
-        fail!("сервер не задан: ph login <адрес> <ключ> или ph connect <имя> <ssh-цель>")
-    };
+    let api = &api()?;
     match sub.as_str() {
         "list" => {
             let v = api.get("/admin/sites")?;
@@ -55,7 +63,7 @@ pub fn run(g: &Global, api: Option<&Api>, mut args: Vec<String>) -> Result<()> {
                 println!("сайтов нет — ph site publish <id> <папка>");
             }
             for s in &list {
-                println!("{:<16} релиз {:<3} {}", s.id, s.release, s.domain_urls.first().unwrap_or(&s.url));
+                println!("{:<16} релиз {:<3} {}", s.id, s.release, address(s));
             }
             Ok(())
         }
@@ -81,11 +89,8 @@ pub fn run(g: &Global, api: Option<&Api>, mut args: Vec<String>) -> Result<()> {
         "download" => {
             need(&args, 1, "ph site download <id> [файл.zip]")?;
             let id = id(&args[0])?;
-            let file = args
-                .get(1)
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(format!("{id}-site-{}.zip", print::stamp_utc())));
-            let size = api.download(&format!("/admin/sites/{id}/download"), &file)?;
+            let base = format!("{id}-site-{}", print::stamp_utc());
+            let (file, size) = api.download_named(&format!("/admin/sites/{id}/download"), args.get(1), &base)?;
             let full = std::fs::canonicalize(&file).unwrap_or(file);
             if g.json {
                 print::json(&json!({ "file": full.display().to_string(), "bytes": size }));
@@ -98,8 +103,7 @@ pub fn run(g: &Global, api: Option<&Api>, mut args: Vec<String>) -> Result<()> {
             need(&args, 1, "ph site remove <id>")?;
             let id = id(&args[0])?;
             if !g.yes {
-                print!("Удалить сайт {id}? Он уйдёт в корзину на сервере. Введите id ещё раз: ");
-                let _ = std::io::stdout().flush();
+                eprint!("Удалить сайт {id}? Он уйдёт в корзину на сервере. Введите id ещё раз: ");
                 let mut line = String::new();
                 let _ = std::io::stdin().read_line(&mut line);
                 if line.trim() != id {
@@ -115,7 +119,9 @@ pub fn run(g: &Global, api: Option<&Api>, mut args: Vec<String>) -> Result<()> {
             Ok(())
         }
         _ => {
-            print!("{HELP}");
+            if !g.json {
+                print!("{HELP}");
+            }
             Err(PhError::usage(format!("нет команды «site {sub}»")))
         }
     }
@@ -186,10 +192,21 @@ fn publish(g: &Global, api: &Api, mut args: Vec<String>, by_key: bool) -> Result
         answer.missing.len(),
         sent_bytes as f64 / 1048576.0
     );
-    for u in s.domain_urls.iter().chain(std::iter::once(&s.url)) {
+    if s.domain_urls.is_empty() {
+        println!("  {}", address(&s));
+    }
+    for u in &s.domain_urls {
         println!("  {u}");
     }
     Ok(())
+}
+
+/// Где открывается сайт; без домена — что сделать.
+fn address(s: &SiteStatus) -> String {
+    match s.domain_urls.first() {
+        Some(u) => u.clone(),
+        None => format!("нет домена: ph site domain {} <домен>", s.id),
+    }
 }
 
 /// Файлы папки: путь через `/`, SHA-256, размер. Служебное (.git, мусор ОС) пропускается.
@@ -212,6 +229,8 @@ fn scan(dir: &Path) -> Result<Vec<(PublishFile, PathBuf)>> {
                 let rel = rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
                 let (sha256, size) = hash_file(&path)?;
                 out.push((PublishFile { path: rel, sha256, size }, path));
+            } else {
+                eprintln!("пропущено (ссылка или не файл): {}", entry.path().display());
             }
         }
     }
@@ -363,8 +382,8 @@ fn out(g: &Global, v: &Value) -> Result<()> {
         return Ok(());
     }
     let s: SiteStatus = typed(v)?;
-    println!("{:<16} релиз {}   {}", s.id, s.release, s.url);
-    for u in &s.domain_urls {
+    println!("{:<16} релиз {}   {}", s.id, s.release, address(&s));
+    for u in s.domain_urls.iter().skip(1) {
         println!("{:<16} {u}", "");
     }
     for a in &s.aliases {
@@ -398,16 +417,6 @@ fn need(args: &[String], n: usize, usage: &str) -> Result<()> {
         return Err(PhError::usage(usage));
     }
     Ok(())
-}
-
-fn take(args: &mut Vec<String>, name: &str) -> Result<Option<String>> {
-    let Some(i) = args.iter().position(|a| a == name) else { return Ok(None) };
-    if i + 1 >= args.len() {
-        return Err(PhError::usage(format!("{name} <значение>")));
-    }
-    let v = args.remove(i + 1);
-    args.remove(i);
-    Ok(Some(v))
 }
 
 fn take_flag(args: &mut Vec<String>, name: &str) -> bool {

@@ -51,6 +51,22 @@ async fn module_end_to_end() {
         assert_eq!(request(port, "GET", "/kv/me", Some(&token), "").1, r#"["save"]"#);
         assert_eq!(request(port, "PUT", "/kv/me/bad key", Some(&token), "x").0, 400);
         assert_eq!(request(port, "PUT", "/kv/me/big", Some(&token), &"x".repeat(70_000)).0, 413);
+        // предел — в символах, как у SDK на .NET: кириллица не отвергается вдвое раньше
+        assert_eq!(request(port, "PUT", "/kv/me/ru", Some(&token), &"ж".repeat(65_536)).0, 204);
+        assert_eq!(request(port, "PUT", "/kv/me/ru", Some(&token), &"ж".repeat(65_537)).0, 413);
+        assert_eq!(request(port, "DELETE", "/kv/me/ru", Some(&token), "").0, 204);
+        // предел на игрока: 1 МБ на все ключи, замена не больше прежнего — всегда можно
+        let full = "x".repeat(65_536);
+        let codes: Vec<u16> =
+            (0..16).map(|i| request(port, "PUT", &format!("/kv/me/f{i}"), Some(&token), &full).0).collect();
+        assert_eq!((codes[14], codes[15]), (204, 413), "{codes:?}");
+        assert_eq!(request(port, "PUT", "/kv/me/f0", Some(&token), &full).0, 204);
+        for i in 0..15 {
+            assert_eq!(request(port, "DELETE", &format!("/kv/me/f{i}"), Some(&token), "").0, 204);
+        }
+        // большое тело без входа не читается в память
+        let big = format!(r#"{{"deviceId":"{}"}}"#, "x".repeat(8000));
+        assert_eq!(request(port, "POST", "/auth/anon", None, &big).0, 413);
         assert_eq!(request(port, "DELETE", "/kv/me/save", Some(&token), "").0, 204);
         assert_eq!(request(port, "GET", "/kv/me/save", Some(&token), "").0, 404);
         assert_eq!(request(port, "GET", "/kv/global/motd", None, "").1, "привет всем");

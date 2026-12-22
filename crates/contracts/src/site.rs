@@ -36,10 +36,24 @@ fn default_redirect() -> u16 {
     308
 }
 
+/// Есть ли в значении подстановка Caddy: `{file.…}`, `{env.…}`, `{http.…}`. Через неё настройки сайта читали бы
+/// файлы и переменные веб-сервера. Скобка перед кавычкой, пробелом или цифрой (JSON в заголовке) — не подстановка.
+pub fn has_placeholder(s: &str) -> bool {
+    s.match_indices('{').any(|(i, _)| s[i + 1..].starts_with(|c: char| c.is_alphabetic() || c == '$' || c == '_'))
+}
+
 impl SiteSettings {
     /// Проверка до публикации: текст ошибки или Ok.
     pub fn validate(&self) -> Result<(), String> {
         let clean = |s: &str| !s.contains(['\r', '\n']);
+        let values = self.headers.values().chain(self.redirects.iter().map(|r| &r.to)).chain([&self.csp]);
+        if let Some(v) = values.into_iter().find(|v| has_placeholder(v)) {
+            return Err(format!("«{v}»: подстановки вида {{имя}} в настройках сайта не разрешены"));
+        }
+        let paths = self.redirects.iter().map(|r| &r.from).chain(&self.immutable);
+        if let Some(p) = paths.into_iter().find(|p| p.contains(['{', '}'])) {
+            return Err(format!("«{p}»: фигурные скобки в пути не разрешены"));
+        }
         if !clean(&self.csp) {
             return Err("csp: перевод строки недопустим".into());
         }
@@ -162,5 +176,9 @@ mod tests {
         assert!(s.validate().is_ok());
         let bad = SiteSettings { headers: [("X-A".into(), "a\nb".into())].into(), ..Default::default() };
         assert!(bad.validate().is_err());
+        let one = |v: &str| SiteSettings { headers: [("X-A".into(), v.into())].into(), ..Default::default() };
+        assert!(one("{file./var/lib/caddy/key}").validate().is_err());
+        assert!(one("a{env.HOME}").validate().is_err());
+        assert!(one(r#"{"group":"csp","max_age":1,"endpoints":[{"url":"/r"}]}"#).validate().is_ok());
     }
 }

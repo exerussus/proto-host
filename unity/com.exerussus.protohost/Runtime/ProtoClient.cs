@@ -14,31 +14,54 @@ namespace Exerussus.ProtoHost
         private const string DeviceKey = "protohost.device";
 
         private readonly string _tokenKey;
+        private readonly string _deviceId;
         private string _token;
+        private int _session;
 
-        public ProtoClient(string server, string module)
+        /// <param name="server">Адрес сервера: https://api.example.com:8443.</param>
+        /// <param name="module">Имя модуля.</param>
+        /// <param name="deviceId">Свой постоянный id игрока (16–128 символов) вместо случайного из PlayerPrefs. Нужен,
+        /// если хранилище не переживает смену адреса страницы (WebGL).</param>
+        public ProtoClient(string server, string module, string deviceId = null)
         {
             if (string.IsNullOrWhiteSpace(server)) throw new ArgumentException("не задан адрес сервера", nameof(server));
             if (string.IsNullOrWhiteSpace(module)) throw new ArgumentException("не задан модуль", nameof(module));
+            if (deviceId != null && (deviceId.Length < 16 || deviceId.Length > 128)) throw new ArgumentException("deviceId: от 16 до 128 символов", nameof(deviceId));
+            _deviceId = deviceId;
             BaseUrl = server.TrimEnd('/') + "/m/" + module;
-            _tokenKey = "protohost.token." + BaseUrl;
+            // у своего deviceId — свой токен: иначе после смены игрока действовал бы вход прежнего
+            _tokenKey = "protohost.token." + BaseUrl + (deviceId == null ? "" : "#" + Hash128.Compute(deviceId));
             _token = PlayerPrefs.GetString(_tokenKey, null);
             PlayerId = PlayerPrefs.GetString(_tokenKey + ".player", null);
         }
 
         public string BaseUrl { get; }
         public string PlayerId { get; private set; }
+
+        /// <summary>id, по которому сервер узнаёт игрока. Это его личность: кто знает id, тот войдёт под ним. Сохраните,
+        /// чтобы перенести игрока (новый адрес страницы, другое устройство), и передайте в конструктор.</summary>
+        public string DeviceId => _deviceId ?? LoadDeviceId();
+
         public bool IsLoggedIn => !string.IsNullOrEmpty(_token);
         public int TimeoutSeconds { get; set; } = 15;
 
         // -- вход ------------------------------------------------------------
 
-        public async Awaitable LoginAnonymous()
+        public async Awaitable LoginAnonymous() => await Login(_session);
+
+        private async Awaitable Login(int session)
         {
-            string body = JsonUtility.ToJson(new AnonLogin { deviceId = DeviceId() });
+            string body = JsonUtility.ToJson(new AnonLogin { deviceId = DeviceId });
             Response r = await Send("POST", "/auth/anon", body, "application/json", auth: false);
             r.ThrowIfFailed();
-            LoginResult result = JsonUtility.FromJson<LoginResult>(r.Text);
+            LoginResult result = null;
+            try { result = JsonUtility.FromJson<LoginResult>(r.Text); }
+            catch (ArgumentException) { }
+            // вместо модуля могла ответить чужая страница (портал Wi-Fi, прокси) — рабочий токен не затирать
+            if (string.IsNullOrEmpty(result?.token) || string.IsNullOrEmpty(result.playerId))
+                throw new ProtoHostException("вход: непонятный ответ сервера", r.Code, r.Url);
+            // пока шёл запрос, вызвали Logout
+            if (session != _session) throw new OperationCanceledException("вход отменён: выполнен выход");
             _token = result.token;
             PlayerId = result.playerId;
             PlayerPrefs.SetString(_tokenKey, _token);
@@ -48,6 +71,7 @@ namespace Exerussus.ProtoHost
 
         public void Logout()
         {
+            _session++;
             _token = null;
             PlayerId = null;
             PlayerPrefs.DeleteKey(_tokenKey);
@@ -70,8 +94,12 @@ namespace Exerussus.ProtoHost
             return r.Text;
         }
 
+        /// <summary>Тело и ответ — классы или структуры с [Serializable] (ограничения JsonUtility).</summary>
         public async Awaitable<T> PostJson<T>(string path, object body)
         {
+            // JsonUtility для таких типов молча отдаёт {}
+            if (body == null || body is System.Collections.IEnumerable || !(body is UnityEngine.Object || body.GetType().IsSerializable))
+                throw new ArgumentException("нужен класс или структура с [Serializable]; словари, списки и анонимные типы JsonUtility не пишет", nameof(body));
             string text = await Post(path, JsonUtility.ToJson(body));
             return JsonUtility.FromJson<T>(text);
         }
@@ -82,7 +110,7 @@ namespace Exerussus.ProtoHost
         public async Awaitable<string> KvGet(string key)
         {
             Response r = await Call("GET", "/kv/me/" + Uri.EscapeDataString(key), null, null);
-            if (r.Code == 404) return null;
+            if (r.IsMissingKey) return null;
             r.ThrowIfFailed();
             return r.Text;
         }
@@ -103,7 +131,7 @@ namespace Exerussus.ProtoHost
         public async Awaitable<string> GlobalGet(string key)
         {
             Response r = await Send("GET", "/kv/global/" + Uri.EscapeDataString(key), null, null, auth: false);
-            if (r.Code == 404) return null;
+            if (r.IsMissingKey) return null;
             r.ThrowIfFailed();
             return r.Text;
         }
@@ -112,16 +140,21 @@ namespace Exerussus.ProtoHost
 
         private async Awaitable<Response> Call(string method, string path, string body, string contentType)
         {
-            if (!IsLoggedIn) await LoginAnonymous();
+            // выход во время запроса отменяет и повторный вход после 401
+            int session = _session;
+            if (!IsLoggedIn) await Login(session);
             Response r = await Send(method, path, body, contentType, auth: true);
             if (r.Code != 401) return r;
 
-            await LoginAnonymous();
+            if (session != _session) throw new OperationCanceledException("запрос отменён: выполнен выход");
+            await Login(session);
             return await Send(method, path, body, contentType, auth: true);
         }
 
         private async Awaitable<Response> Send(string method, string path, string body, string contentType, bool auth)
         {
+            // без «/» путь приклеился бы к имени модуля, и запрос с токеном ушёл бы другому
+            if (!path.StartsWith("/", StringComparison.Ordinal)) path = "/" + path;
             using var request = new UnityWebRequest(BaseUrl + path, method);
             request.downloadHandler = new DownloadHandlerBuffer();
             request.timeout = TimeoutSeconds;
@@ -143,7 +176,7 @@ namespace Exerussus.ProtoHost
             };
         }
 
-        private static string DeviceId()
+        private static string LoadDeviceId()
         {
             string id = PlayerPrefs.GetString(DeviceKey, null);
             if (string.IsNullOrEmpty(id))
@@ -162,6 +195,10 @@ namespace Exerussus.ProtoHost
             public string Error;
             public string Url;
 
+            /// <summary>404 самого модуля — «ключа нет». 404 с {"error": …} отвечает хост: модуля нет или он выключен, и
+            /// принять это за пустое сохранение нельзя.</summary>
+            public bool IsMissingKey => Code == 404 && string.IsNullOrEmpty(HostError());
+
             public void ThrowIfFailed()
             {
                 if (Error == null && Code >= 200 && Code < 300) return;
@@ -172,13 +209,16 @@ namespace Exerussus.ProtoHost
             private string ErrorText()
             {
                 if (string.IsNullOrEmpty(Text)) return Error ?? "ошибка";
-                try
-                {
-                    ErrorBody e = JsonUtility.FromJson<ErrorBody>(Text);
-                    if (!string.IsNullOrEmpty(e?.error)) return e.error;
-                }
-                catch (ArgumentException) { }
+                string e = HostError();
+                if (!string.IsNullOrEmpty(e)) return e;
                 return Text.Length > 200 ? Text.Substring(0, 200) : Text;
+            }
+
+            private string HostError()
+            {
+                if (string.IsNullOrEmpty(Text)) return null;
+                try { return JsonUtility.FromJson<ErrorBody>(Text)?.error; }
+                catch (ArgumentException) { return null; }
             }
         }
 

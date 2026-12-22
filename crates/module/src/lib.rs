@@ -31,7 +31,7 @@ pub use context::Context;
 #[cfg(feature = "sqlite")]
 pub use db::Db;
 #[cfg(feature = "sqlite")]
-pub use kv::{Kv, GLOBAL, MAX_VALUE_BYTES};
+pub use kv::{Kv, GLOBAL, MAX_VALUE_BYTES, MAX_VALUE_CHARS};
 #[cfg(feature = "sqlite")]
 pub use serve::serve;
 pub use serve::serve_on;

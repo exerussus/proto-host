@@ -9,6 +9,8 @@ namespace ProtoHost.Module;
 public sealed class KvStore
 {
     public const int MaxValueChars = 64 * 1024;
+    /// <summary>Предел на игрока: ключи, значения и по 64 байта на запись. Вход анонимный — без предела один клиент занял бы диск.</summary>
+    public const int MaxPlayerBytes = 1024 * 1024;
     public const string Global = "global";
 
     private readonly ProtoDb _db;
@@ -48,6 +50,24 @@ public sealed class KvStore
             INSERT INTO kv (scope, key, value, updated) VALUES ($s, $k, $v, $t)
             ON CONFLICT (scope, key) DO UPDATE SET value = excluded.value, updated = excluded.updated
             """, ("$s", scope), ("$k", key), ("$v", value), ("$t", DateTimeOffset.UtcNow.ToUnixTimeSeconds()));
+    }
+
+    /// <summary>
+    /// Запись с пределом на всю область; false — места нет, ничего не изменено. Не увеличивать своё значение можно и
+    /// сверх предела: иначе прежние большие сохранения перестали бы обновляться.
+    /// </summary>
+    public bool SetLimited(string scope, string key, string value, int maxBytes)
+    {
+        if (value.Length > MaxValueChars) throw new ArgumentException("значение длиннее 64 КБ");
+        using SqliteConnection c = _db.Open();
+        return ProtoDb.Execute(c, """
+            INSERT INTO kv (scope, key, value, updated) SELECT $s, $k, $v, $t WHERE
+                (SELECT COALESCE(SUM(LENGTH(CAST(value AS BLOB)) + LENGTH(key) + 64), 0)
+                    FROM kv WHERE scope = $s AND key <> $k) + LENGTH(CAST($v AS BLOB)) + LENGTH($k) + 64 <= $max
+                OR LENGTH(CAST($v AS BLOB)) <=
+                    (SELECT LENGTH(CAST(value AS BLOB)) FROM kv WHERE scope = $s AND key = $k)
+            ON CONFLICT (scope, key) DO UPDATE SET value = excluded.value, updated = excluded.updated
+            """, ("$s", scope), ("$k", key), ("$v", value), ("$t", DateTimeOffset.UtcNow.ToUnixTimeSeconds()), ("$max", maxBytes)) > 0;
     }
 
     public bool Delete(string scope, string key)

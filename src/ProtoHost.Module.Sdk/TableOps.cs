@@ -25,7 +25,9 @@ public static class TableOps
         int r = FindRow(grid, id);
         if (r < 0)
         {
-            grid.Add([.. row]);
+            // строка без ячеек не потеряла бы ID; с чужим ID — плодилась бы заново при каждом повторе
+            if (row.Length > 0 && row[0] != id) return TableResult.Fail("row[0] != id");
+            grid.Add(row.Length == 0 ? [id] : [.. row]);
             return TableResult.Done;
         }
         for (int c = 0; c < row.Length; c++) Set(grid[r], c, row[c]);
@@ -73,6 +75,7 @@ public static class TableOps
         if (string.IsNullOrEmpty(name)) return TableResult.Fail("no column");
         int c = FindColumn(grid, name);
         if (c < 0) return TableResult.Done;
+        if (c == 0) return TableResult.Fail("id column");
         foreach (List<string> row in grid)
             if (row.Count > c) row.RemoveAt(c);
         return TableResult.Done;

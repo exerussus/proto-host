@@ -1,8 +1,8 @@
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.IO;
 using System.Text;
+using System.Threading.Tasks;
 
 namespace Exerussus.ProtoHost.Editor
 {
@@ -47,7 +47,7 @@ namespace Exerussus.ProtoHost.Editor
             all.Add("--yes");
             all.AddRange(args);
 
-            var psi = new ProcessStartInfo(string.IsNullOrEmpty(Program) ? "ph" : Program)
+            var psi = new System.Diagnostics.ProcessStartInfo(string.IsNullOrEmpty(Program) ? "ph" : Program)
             {
                 UseShellExecute = false,
                 RedirectStandardOutput = true,
@@ -62,21 +62,39 @@ namespace Exerussus.ProtoHost.Editor
 
             try
             {
-                using var p = Process.Start(psi);
-                if (p == null) return new Result(-1, "", "ph не запустился");
-                var stderr = p.StandardError.ReadToEndAsync();
-                string stdout = p.StandardOutput.ReadToEnd();
+                using var p = System.Diagnostics.Process.Start(psi);
+                if (p == null) return Fail("ph не запустился");
+                // оба потока читаются в фоне: ожидание вывода не должно обойти срок и подвесить редактор
+                Task<string> stderr = p.StandardError.ReadToEndAsync();
+                Task<string> stdout = p.StandardOutput.ReadToEndAsync();
                 if (!p.WaitForExit(timeoutSeconds * 1000))
                 {
                     try { p.Kill(); } catch (InvalidOperationException) { }
-                    return new Result(-1, stdout, "ph не уложился в " + timeoutSeconds + " с");
+                    return Fail("ph не уложился в " + timeoutSeconds + " с");
                 }
-                return new Result(p.ExitCode, stdout, stderr.Result);
+                // вывод может держать дочерний ssh: ждать его без срока нельзя
+                if (!Task.WaitAll(new Task[] { stdout, stderr }, 5000)) return Fail("ph завершился, но вывод не закрыт");
+                return new Result(p.ExitCode, stdout.Result, stderr.Result);
             }
             catch (System.ComponentModel.Win32Exception e)
             {
-                return new Result(-1, "", "не найден ph (положите ph.exe в папку из PATH): " + e.Message);
+                return Fail("не найден ph (положите ph.exe в папку из PATH): " + e.Message);
             }
+        }
+
+        private static Result Fail(string text) => new Result(-1, "{\"error\":\"" + Escape(text) + "\"}", text);
+
+        /// <summary>Строка внутри JSON (сборка не ссылается на UnityEngine, поэтому без JsonUtility).</summary>
+        private static string Escape(string text)
+        {
+            var sb = new StringBuilder();
+            foreach (char c in text)
+            {
+                if (c == '"' || c == '\\') sb.Append('\\').Append(c);
+                else if (c < ' ') sb.Append("\\u").Append(((int)c).ToString("x4"));
+                else sb.Append(c);
+            }
+            return sb.ToString();
         }
 
         /// <summary>Аргумент командной строки по правилам Windows (кавычки, обратные косые перед кавычками).</summary>

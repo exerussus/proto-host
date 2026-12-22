@@ -1,7 +1,7 @@
 //! Один модуль: процесс, его лог, перезапуск при падении (1, 2, 5, 10, 30 с), остановка после 10 падений
 //! за 10 минут, лимит памяти. Запуск и остановка идут по очереди через `gate`.
 
-use crate::cgroup::{self, Cgroups, ModuleCgroup};
+use crate::cgroup::{self, Cgroups, ModuleCgroup, Owner};
 use crate::config::HostConfig;
 use crate::error::{HostError, HostResult};
 use crate::isolation::{self, Account};
@@ -14,13 +14,17 @@ use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::sync::watch;
 
 const BACKOFF_SECONDS: [u64; 5] = [1, 2, 5, 10, 30];
 const CRASH_LIMIT: usize = 10;
 const CRASH_WINDOW: Duration = Duration::from_secs(600);
 const STOP_TIMEOUT: Duration = Duration::from_secs(8);
+/// Сколько ждать, пока ядро заморозит или добьёт процессы.
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Длиннее строка вывода пишется в журнал частями.
+const MAX_LINE: usize = 16 * 1024;
 const MEMORY_ERROR: &str = "превышен лимит памяти";
 
 /// state.json модуля (формат прежнего хоста).
@@ -41,11 +45,15 @@ pub struct RunEnv {
     /// Модули под своими пользователями.
     pub isolate: bool,
     pub cgroups: Option<Cgroups>,
+    /// Хост останавливается: копирование данных прерывается.
+    pub stopping: std::sync::atomic::AtomicBool,
 }
 
 struct Runtime {
     status: &'static str,
     pid: Option<u32>,
+    /// Группа процессов последнего запуска: главный процесс мог завершиться, а его потомки — нет.
+    owner: Option<Owner>,
     exited: Option<watch::Receiver<bool>>,
     stopping: bool,
     /// Растёт при каждом запуске и остановке: отложенный перезапуск со старым номером не выполняется.
@@ -58,7 +66,8 @@ struct Runtime {
     manifest: Option<ModuleManifest>,
     cgroup: Option<ModuleCgroup>,
     oom_seen: u64,
-    paused: bool,
+    /// Хост сам убил процесс за память (замер без cgroup).
+    memory_killed: bool,
 }
 
 pub struct Module {
@@ -68,6 +77,8 @@ pub struct Module {
     state: Mutex<ModuleState>,
     rt: Mutex<Runtime>,
     gate: tokio::sync::Mutex<()>,
+    /// state.json есть, но не читается: модуль стоит, файл не перезаписывается.
+    broken: Option<String>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -77,22 +88,26 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Module {
     pub fn load(id: &str, env: Arc<RunEnv>) -> Arc<Module> {
         let paths = &env.paths;
-        let state: ModuleState = files::read_json(&paths.state(id)).ok().flatten().unwrap_or_default();
+        let (state, broken) = match files::read_json::<ModuleState>(&paths.state(id)) {
+            Ok(s) => (s.unwrap_or_default(), None),
+            Err(e) => (ModuleState::default(), Some(format!("state.json не читается, модуль остановлен: {e}"))),
+        };
         let mut rt = Runtime {
             status: if state.current == 0 { states::NO_RELEASE } else { states::OFF },
             pid: None,
+            owner: None,
             exited: None,
             stopping: false,
             generation: 0,
             crashes: VecDeque::new(),
             restarts: 0,
-            last_error: None,
+            last_error: broken.clone(),
             started_at: None,
             memory_bytes: 0,
             manifest: None,
             cgroup: None,
             oom_seen: 0,
-            paused: false,
+            memory_killed: false,
         };
         if state.current > 0 {
             match manifest::read(&paths.release(id, state.current), id) {
@@ -100,9 +115,14 @@ impl Module {
                 Err(e) => rt.last_error = Some(e.message),
             }
         }
+        let log = ModuleLog::new(paths.logs(id));
+        if let Some(e) = &broken {
+            log.write("host", e);
+        }
         Arc::new(Module {
             id: id.to_string(),
-            log: ModuleLog::new(paths.logs(id)),
+            log,
+            broken,
             env,
             state: Mutex::new(state),
             rt: Mutex::new(rt),
@@ -116,9 +136,15 @@ impl Module {
 
     /// Изменить состояние и сохранить state.json.
     pub fn update_state(&self, f: impl FnOnce(&mut ModuleState)) -> HostResult<ModuleState> {
+        if let Some(e) = &self.broken {
+            return Err(HostError::internal(format!("{}: {e}", self.id)));
+        }
         let mut s = lock(&self.state);
-        f(&mut s);
-        files::write_json(&self.env.paths.state(&self.id), &*s, 0o600)?;
+        // в памяти — только то, что записано на диск
+        let mut next = s.clone();
+        f(&mut next);
+        files::write_json(&self.env.paths.state(&self.id), &next, 0o600)?;
+        *s = next;
         Ok(s.clone())
     }
 
@@ -162,6 +188,7 @@ impl Module {
 
     pub async fn start(self: &Arc<Self>) {
         let _g = self.gate.lock().await;
+        self.kill_leftovers().await;
         self.start_locked();
     }
 
@@ -190,26 +217,82 @@ impl Module {
         let limit = rt.manifest.as_ref().map(|m| u64::from(m.memory_mb)).unwrap_or(0);
         if rt.cgroup.is_none() && limit > 0 && bytes > limit * 1024 * 1024 {
             self.log.write("host", &format!("память {} МБ больше лимита {limit} МБ — перезапуск", bytes / 1024 / 1024));
-            rt.last_error = Some(MEMORY_ERROR.into());
+            rt.memory_killed = true;
             signal_group(pid, libc::SIGKILL);
         }
     }
 
-    /// Заморозить процессы модуля (для согласованного снимка данных) или разморозить.
-    pub fn pause(&self, on: bool) {
-        let mut rt = lock(&self.rt);
-        if rt.paused == on {
-            return;
+    /// Выполнить `f` (в отдельном потоке), пока процессы модуля заморожены. Запуски, остановки и другие снимки
+    /// этого модуля ждут.
+    pub async fn while_frozen<T: Send + 'static>(
+        self: &Arc<Self>,
+        f: impl FnOnce() -> HostResult<T> + Send + 'static,
+    ) -> HostResult<T> {
+        let _g = self.gate.lock().await;
+        let thaw = Thaw(self.clone());
+        self.freeze().await?;
+        let r = tokio::task::spawn_blocking(f).await;
+        drop(thaw);
+        r.map_err(|e| HostError::internal(e.to_string()))?
+    }
+
+    /// Выполнить `f`, пока модуль остановлен; включённый потом запускается, даже если `f` не удалась.
+    pub async fn while_stopped<T: Send + 'static>(
+        self: &Arc<Self>,
+        f: impl FnOnce() -> HostResult<T> + Send + 'static,
+    ) -> HostResult<T> {
+        let _g = self.gate.lock().await;
+        self.stop_locked().await;
+        let r = tokio::task::spawn_blocking(f).await;
+        if self.state().enabled {
+            lock(&self.rt).crashes.clear();
+            self.start_locked();
         }
-        let Some(pid) = rt.pid else {
-            rt.paused = false;
-            return;
+        r.map_err(|e| HostError::internal(e.to_string()))?
+    }
+
+    /// Заморозить всё, что осталось от модуля, и дождаться, пока процессы действительно встанут.
+    async fn freeze(&self) -> HostResult<()> {
+        let (owner, cg) = {
+            let rt = lock(&self.rt);
+            (rt.owner, rt.cgroup.clone())
         };
-        let frozen = rt.cgroup.as_ref().map(|cg| cg.freeze(on)).unwrap_or(false);
-        if !frozen {
-            signal_group(pid, if on { libc::SIGSTOP } else { libc::SIGCONT });
+        let Some(owner) = owner else { return Ok(()) };
+        if let Some(cg) = cg {
+            if cg.freeze(true) && settle(|| cg.is_frozen()).await {
+                return Ok(());
+            }
+            return Err(HostError::internal(format!("{}: процессы не замерли, снимок не сделан", self.id)));
         }
-        rt.paused = on;
+        let stopped = || {
+            owner.signal(libc::SIGSTOP);
+            owner.members().iter().all(|(_, stopped)| *stopped)
+        };
+        if settle(stopped).await {
+            return Ok(());
+        }
+        Err(HostError::internal(format!("{}: процессы не замерли, снимок не сделан", self.id)))
+    }
+
+    /// Добить потомков прошлого запуска и дождаться, пока их не станет: иначе порт и данные ещё заняты.
+    async fn kill_leftovers(&self) {
+        let (owner, cg) = {
+            let rt = lock(&self.rt);
+            (rt.owner, rt.cgroup.clone())
+        };
+        let Some(owner) = owner else { return };
+        if let Some(cg) = &cg {
+            cg.signal(libc::SIGKILL);
+        }
+        // повторно, пока кто-то жив: за время обхода мог появиться новый потомок
+        let gone = || {
+            owner.signal(libc::SIGKILL);
+            !is_alive(owner, cg.as_ref())
+        };
+        if !settle(gone).await {
+            self.log.write("host", "часть процессов модуля не завершилась даже по SIGKILL");
+        }
+        lock(&self.rt).owner = None;
     }
 
     // -- внутреннее --------------------------------------------------------
@@ -263,8 +346,6 @@ impl Module {
                 m.r#static.iter().filter(|s| !s.is_empty()).filter_map(|s| resolve_inside(&dir, s)).collect();
             isolation::secure_module_dir(&paths.module(id), a, &statics)
                 .map_err(|e| HostError::internal(format!("права папки модуля: {e}")))?;
-            files::chown_tree(&cache, a.uid, a.gid)?;
-            files::chmod(&cache, 0o700)?;
             Some(a)
         } else {
             None
@@ -281,6 +362,11 @@ impl Module {
             None => None,
         };
 
+        // без секретов модуль запускать нельзя: он может начать работать не с теми настройками
+        let secrets: BTreeMap<String, String> = files::read_json(&paths.secrets(id))
+            .map_err(|e| HostError::internal(format!("секреты не читаются: {e}")))?
+            .unwrap_or_default();
+
         let mut cmd = tokio::process::Command::new(&exe);
         cmd.args(&m.args)
             .current_dir(&dir)
@@ -296,7 +382,7 @@ impl Module {
         cmd.env("TMPDIR", &cache);
         cmd.env("DOTNET_BUNDLE_EXTRACT_BASE_DIR", &cache);
         cmd.env("DOTNET_CLI_TELEMETRY_OPTOUT", "1");
-        for (k, v) in self.read_secrets() {
+        for (k, v) in secrets {
             cmd.env(k, v);
         }
         cmd.env("PROTO_MODULE", id);
@@ -330,12 +416,7 @@ impl Module {
         ] {
             if let Some(pipe) = pipe {
                 let me = self.clone();
-                tokio::spawn(async move {
-                    let mut lines = BufReader::new(pipe).lines();
-                    while let Ok(Some(line)) = lines.next_line().await {
-                        me.log.write(source, &line);
-                    }
-                });
+                tokio::spawn(async move { read_lines(pipe, |line| me.log.write(source, line)).await });
             }
         }
 
@@ -345,11 +426,12 @@ impl Module {
             rt.oom_seen = cg.as_ref().map(|c| c.oom_kills()).unwrap_or(0);
             rt.cgroup = cg;
             rt.pid = Some(pid);
+            rt.owner = (pid > 0).then_some(Owner { group: pid, uid: account.map(|a| a.uid) });
             rt.exited = Some(rx);
             rt.status = states::RUNNING;
             rt.started_at = Some(clock::now_secs());
             rt.memory_bytes = 0;
-            rt.paused = false;
+            rt.memory_killed = false;
         }
         self.log.write("host", &format!("запущен выпуск {}, порт {}, pid {pid}", state.current, state.port));
 
@@ -363,29 +445,32 @@ impl Module {
     }
 
     async fn stop_locked(self: &Arc<Self>) {
-        let (pid, exited, cg_dir) = {
+        let (pid, exited, owner, cg) = {
             let mut rt = lock(&self.rt);
             rt.generation += 1;
             rt.stopping = true;
-            (rt.pid, rt.exited.take(), rt.cgroup.as_ref().map(|c| c.dir.clone()))
+            (rt.pid, rt.exited.take(), rt.owner, rt.cgroup.clone())
         };
         if let Some(pid) = pid {
-            if lock(&self.rt).paused {
-                self.pause(false);
-            }
             signal_group(pid, libc::SIGTERM);
-            let mut finished = false;
+            let deadline = Instant::now() + STOP_TIMEOUT;
+            let left = || deadline.saturating_duration_since(Instant::now());
             if let Some(mut rx) = exited.clone() {
-                finished = tokio::time::timeout(STOP_TIMEOUT, rx.wait_for(|v| *v)).await.is_ok();
+                let _ = tokio::time::timeout(left(), rx.wait_for(|v| *v)).await;
             }
-            if !finished {
-                signal_group(pid, libc::SIGKILL);
-                if let Some(dir) = &cg_dir {
-                    let _ = std::fs::write(dir.join("cgroup.kill"), "1");
-                }
-                if let Some(mut rx) = exited {
-                    let _ = tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|v| *v)).await;
-                }
+            // главный процесс вышел — потомкам остаток того же срока: они могут дописывать данные. Тем, кто
+            // ушёл в свою группу, первая просьба не дошла
+            if let Some(o) = owner {
+                o.signal_outside_group(libc::SIGTERM);
+            }
+            while owner.is_some_and(|o| is_alive(o, cg.as_ref())) && !left().is_zero() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        self.kill_leftovers().await;
+        if pid.is_some() {
+            if let Some(mut rx) = exited {
+                let _ = tokio::time::timeout(SETTLE_TIMEOUT, rx.wait_for(|v| *v)).await;
             }
             self.log.write("host", "остановлен");
         }
@@ -396,7 +481,6 @@ impl Module {
         rt.started_at = None;
         rt.memory_bytes = 0;
         rt.stopping = false;
-        rt.paused = false;
     }
 
     fn on_exited(self: &Arc<Self>, generation: u64, status: std::io::Result<std::process::ExitStatus>) {
@@ -408,14 +492,20 @@ impl Module {
         rt.exited = None;
         rt.started_at = None;
         rt.memory_bytes = 0;
-        rt.paused = false;
+        // потомки без главного процесса: дать завершиться до перезапуска, там их добьют
+        if let Some(owner) = rt.owner {
+            owner.signal(libc::SIGTERM);
+        }
+        let memory_killed = std::mem::take(&mut rt.memory_killed);
         let oom = rt.cgroup.as_ref().map(|c| c.oom_kills()).unwrap_or(0);
         let how = describe_exit(&status);
         if oom > rt.oom_seen {
             rt.oom_seen = oom;
             rt.last_error = Some(MEMORY_ERROR.into());
             self.log.write("host", &format!("процесс убит ядром: {MEMORY_ERROR}"));
-        } else if rt.last_error.as_deref() != Some(MEMORY_ERROR) {
+        } else if memory_killed {
+            rt.last_error = Some(MEMORY_ERROR.into());
+        } else {
             rt.last_error = Some(format!("процесс завершился {how}"));
         }
         self.log.write("host", &format!("процесс завершился, {how}"));
@@ -438,6 +528,16 @@ impl Module {
                     self.id
                 ),
             );
+            let generation = rt.generation;
+            let me = self.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let _g = me.gate.lock().await;
+                let still = lock(&me.rt).generation == generation;
+                if still {
+                    me.kill_leftovers().await;
+                }
+            });
             return;
         }
         let delay = BACKOFF_SECONDS[(rt.crashes.len() - 1).min(BACKOFF_SECONDS.len() - 1)];
@@ -450,13 +550,87 @@ impl Module {
             let _g = me.gate.lock().await;
             let still = lock(&me.rt).generation == generation;
             if still && me.state().enabled {
+                me.kill_leftovers().await;
                 me.start_locked();
             }
         });
     }
+}
 
-    fn read_secrets(&self) -> BTreeMap<String, String> {
-        files::read_json(&self.env.paths.secrets(&self.id)).ok().flatten().unwrap_or_default()
+/// Разморозка при любом исходе снимка.
+struct Thaw(Arc<Module>);
+
+impl Drop for Thaw {
+    fn drop(&mut self) {
+        let rt = lock(&self.0.rt);
+        if let Some(cg) = &rt.cgroup {
+            cg.freeze(false);
+        } else if let Some(owner) = rt.owner {
+            owner.signal(libc::SIGCONT);
+        }
+    }
+}
+
+/// Ждать условия не дольше SETTLE_TIMEOUT.
+async fn settle(done: impl Fn() -> bool) -> bool {
+    let until = Instant::now() + SETTLE_TIMEOUT;
+    while !done() {
+        if Instant::now() >= until {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    true
+}
+
+fn is_alive(owner: Owner, cg: Option<&ModuleCgroup>) -> bool {
+    cg.is_some_and(ModuleCgroup::is_populated) || !owner.members().is_empty()
+}
+
+/// Вывод модуля построчно до самого конца: чужая кодировка и строки без конца не должны закрыть трубу (модуль
+/// упал бы на записи) или занять память хоста.
+async fn read_lines(pipe: impl AsyncRead + Unpin, mut write: impl FnMut(&str)) {
+    let mut r = BufReader::new(pipe);
+    let mut line: Vec<u8> = Vec::new();
+    loop {
+        let (used, ended) = match r.fill_buf().await {
+            Ok([]) => break,
+            Ok(buf) => {
+                let room = MAX_LINE - line.len();
+                match buf.iter().take(room).position(|b| *b == b'\n') {
+                    Some(i) => {
+                        line.extend_from_slice(&buf[..i]);
+                        (i + 1, true)
+                    }
+                    None => {
+                        let n = buf.len().min(room);
+                        line.extend_from_slice(&buf[..n]);
+                        (n, false)
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        r.consume(used);
+        if ended {
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            write(&String::from_utf8_lossy(&line));
+            line.clear();
+        } else if line.len() >= MAX_LINE {
+            // не резать символ пополам
+            let cut = match std::str::from_utf8(&line) {
+                Err(e) if e.error_len().is_none() && e.valid_up_to() > 0 => e.valid_up_to(),
+                _ => line.len(),
+            };
+            write(&String::from_utf8_lossy(&line[..cut]));
+            line.drain(..cut);
+        }
+    }
+    if !line.is_empty() {
+        write(&String::from_utf8_lossy(&line));
     }
 }
 
@@ -472,15 +646,30 @@ fn describe_exit(status: &std::io::Result<std::process::ExitStatus>) -> String {
     }
 }
 
-/// Сигнал всей группе процессов модуля (модуль запускается лидером своей группы).
-fn signal_group(pid: u32, sig: i32) {
-    if pid == 0 {
-        return;
+/// Сигнал всей группе процессов модуля (модуль запускается лидером своей группы). Только группе: номер самого
+/// завершённого процесса мог достаться чужому.
+fn signal_group(group: u32, sig: i32) {
+    if group > 1 {
+        // SAFETY: kill без побочных эффектов в нашем процессе.
+        unsafe { libc::kill(-(group as i32), sig) };
     }
-    // SAFETY: kill без побочных эффектов в нашем процессе.
-    unsafe {
-        if libc::kill(-(pid as i32), sig) != 0 {
-            libc::kill(pid as i32, sig);
-        }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn output_lines() {
+        let mut data = b"ok\r\n\xcf\xf0\n\nafter\n".to_vec();
+        data.extend("ж".repeat(MAX_LINE).bytes());
+        data.extend_from_slice(b"\nend");
+        let mut got = Vec::new();
+        read_lines(&data[..], |l| got.push(l.to_string())).await;
+        assert_eq!(&got[..4], ["ok", "\u{fffd}\u{fffd}", "", "after"]);
+        assert_eq!(got.last().unwrap(), "end");
+        let long = &got[4..got.len() - 1];
+        assert!(long.iter().all(|l| l.len() <= MAX_LINE));
+        assert_eq!(long.concat(), "ж".repeat(MAX_LINE));
     }
 }

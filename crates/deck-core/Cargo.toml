@@ -11,3 +11,6 @@ protohost-contracts.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 efc-core.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

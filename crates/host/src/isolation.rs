@@ -29,8 +29,11 @@ pub fn user_name(id: &str) -> String {
 }
 
 pub fn lookup(name: &str) -> Option<Account> {
+    // буфер getpwnam общий на процесс: без замка два модуля, запускаясь разом, получали бы чужой uid
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let c = CString::new(name).ok()?;
-    // SAFETY: getpwnam возвращает указатель на статический буфер; читаем сразу.
+    // SAFETY: getpwnam возвращает указатель на статический буфер; читаем сразу, под замком.
     unsafe {
         let pw = libc::getpwnam(c.as_ptr());
         if pw.is_null() {
@@ -42,6 +45,14 @@ pub fn lookup(name: &str) -> Option<Account> {
 
 /// Найти или создать системного пользователя модуля.
 pub fn ensure_user(id: &str) -> Result<Account, String> {
+    let a = find_or_create(id)?;
+    if a.uid == 0 || a.gid == 0 {
+        return Err(format!("{}: права root модулю не даются", user_name(id)));
+    }
+    Ok(a)
+}
+
+fn find_or_create(id: &str) -> Result<Account, String> {
     let name = user_name(id);
     if let Some(a) = lookup(&name) {
         return Ok(a);
@@ -60,7 +71,7 @@ pub fn ensure_user(id: &str) -> Result<Account, String> {
 /// Права на папку модуля под пользователя `a`:
 /// - modules/<id> — root, 0751 (Caddy проходит к статике, читать не может);
 /// - releases — root:<группа модуля>, папки 0750, файлы 0640 (исполняемые 0750); static — всем на чтение;
-/// - data — владелец модуль, 0700; logs, state.json, secrets.json — только root.
+/// - data и cache — владелец модуль, 0700; logs, state.json, secrets.json — только root.
 pub fn secure_module_dir(module_dir: &Path, a: Account, static_dirs: &[std::path::PathBuf]) -> std::io::Result<()> {
     files::chmod(module_dir, 0o751)?;
     let releases = module_dir.join("releases");
@@ -97,13 +108,15 @@ pub fn secure_module_dir(module_dir: &Path, a: Account, static_dirs: &[std::path
             })?;
         }
     }
-    let data = module_dir.join("data");
-    std::fs::create_dir_all(&data)?;
-    use std::os::unix::fs::MetadataExt;
-    if std::fs::metadata(&data)?.uid() != a.uid {
-        files::chown_tree(&data, a.uid, a.gid)?;
+    for own in ["data", "cache"] {
+        let dir = module_dir.join(own);
+        std::fs::create_dir_all(&dir)?;
+        use std::os::unix::fs::MetadataExt;
+        if std::fs::metadata(&dir)?.uid() != a.uid {
+            files::chown_tree(&dir, a.uid, a.gid)?;
+        }
+        files::chmod(&dir, 0o700)?;
     }
-    files::chmod(&data, 0o700)?;
     for private in ["logs", "state.json", "secrets.json"] {
         let p = module_dir.join(private);
         if p.exists() {

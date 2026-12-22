@@ -52,7 +52,8 @@ pub fn builtin() -> Vec<Action> {
             "update",
             "Обновить proto-host",
             Change,
-            "curl -fsSL https://github.com/exerussus/proto-host/releases/latest/download/install.sh | bash -s -- {domain}",
+            // сначала скачать целиком, потом запускать: оборванная загрузка не должна выполниться или сойти за успех
+            "(f=$(mktemp) && curl -fsSL https://github.com/exerussus/proto-host/releases/latest/download/install.sh -o \"$f\" && bash \"$f\" {domain}; r=$?; rm -f \"$f\"; exit $r)",
         ),
     ]
 }
@@ -69,8 +70,13 @@ pub fn for_server(config: &DeckConfig, server: &Server) -> Vec<Action> {
     list.into_iter().map(|x| Action { cmd: substitute(&x.cmd, server), ..x }).collect()
 }
 
+/// Значения попадают в команду root как есть, поэтому подставляются только правильные имя, адрес и домен
+/// (deck.json правят и руками, и программы).
 pub fn substitute(cmd: &str, s: &Server) -> String {
-    cmd.replace("{name}", &s.name).replace("{host}", &s.host).replace("{domain}", &s.domain)
+    let name = if crate::config::is_valid_name(&s.name) { s.name.as_str() } else { "" };
+    let host = if crate::config::is_valid_host(&s.host) { s.host.as_str() } else { "" };
+    let domain = protohost_contracts::normalize_domain(&s.domain).unwrap_or_default();
+    cmd.replace("{name}", name).replace("{host}", host).replace("{domain}", &domain)
 }
 
 #[cfg(test)]
@@ -107,7 +113,9 @@ mod tests {
         let list = for_server(&config, &server);
         assert!(list.iter().any(|x| x.id == "st"));
         assert_eq!(list.iter().find(|x| x.id == "reboot").unwrap().cmd, "shutdown -r +1");
-        assert!(list.iter().find(|x| x.id == "update").unwrap().cmd.ends_with("bash -s -- api.example.com"));
+        assert!(list.iter().find(|x| x.id == "update").unwrap().cmd.contains("bash \"$f\" api.example.com;"));
+        let evil = Server { domain: "x; id".into(), ..server.clone() };
+        assert!(!for_server(&config, &evil).iter().any(|x| x.cmd.contains("; id")));
         let bare = Server { sets: vec!["server".into()], ..Default::default() };
         assert!(for_server(&config, &bare).iter().all(|x| x.set == "server"));
     }

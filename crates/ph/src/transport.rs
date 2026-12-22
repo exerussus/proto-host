@@ -2,7 +2,7 @@
 //! (`ssh <цель> protohost api` — на сервере это мост к админ-сокету хоста, доступный только root).
 
 use crate::error::{PhError, Result};
-use crate::http::{read_response, write_request, Request, Response};
+use crate::http::{read_response, write_request, Request, Response, SendError};
 use crate::target::HttpTarget;
 use std::io::{self, BufReader, Read};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -12,6 +12,8 @@ use std::time::Duration;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const IO_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// Отправка сорвалась: ответ, если он есть, уже в пути.
+const LATE_ANSWER: Duration = Duration::from_secs(10);
 
 pub enum Transport {
     Http(HttpTarget),
@@ -46,9 +48,48 @@ fn send_local(socket: &std::path::Path, req: Request) -> Result<Response> {
     use std::os::unix::net::UnixStream;
     let fail = |e: &dyn std::fmt::Display| PhError::new(format!("хост на этой машине ({}): {e}", socket.display()));
     let mut stream = UnixStream::connect(socket).map_err(|e| fail(&e))?;
-    write_request(&mut stream, &req, "protohost").map_err(|e| fail(&e))?;
+    let sent = write_request(&mut stream, &req, "protohost");
     let _ = stream.shutdown(std::net::Shutdown::Write);
-    read_response(BufReader::new(stream), req.method).map_err(|e| fail(&e))
+    if sent.is_err() {
+        let _ = stream.set_read_timeout(Some(LATE_ANSWER));
+    }
+    answer(sent, || read_response(BufReader::new(stream), req.method), &|e| fail(e))
+}
+
+/// Сервер может отказать, не дочитав тело (неверный ключ, слишком большой файл), — тогда важен его ответ, а не
+/// ошибка отправки.
+fn answer(
+    sent: std::result::Result<(), SendError>,
+    read: impl FnOnce() -> io::Result<Response>,
+    fail: &dyn Fn(&io::Error) -> PhError,
+) -> Result<Response> {
+    match sent {
+        Ok(()) => read().map_err(|e| fail(&e)),
+        Err(SendError::File(e)) => Err(e.into()),
+        Err(SendError::Net(e)) => match read() {
+            Ok(resp) if !resp.ok() => Ok(resp),
+            _ => Err(fail(&e)),
+        },
+    }
+}
+
+/// Только чтение из TLS: обычный поток rustls перед чтением дописывает неотправленное и на закрытом сервером
+/// соединении падает, не дойдя до ответа.
+struct TlsRead(rustls::StreamOwned<rustls::ClientConnection, TcpStream>);
+
+impl Read for TlsRead {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            match self.0.conn.reader().read(buf) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                other => return other,
+            }
+            if self.0.conn.read_tls(&mut self.0.sock)? == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            self.0.conn.process_new_packets().map_err(io::Error::other)?;
+        }
+    }
 }
 
 // -- HTTP(S) ---------------------------------------------------------------
@@ -79,15 +120,22 @@ fn send_http(t: &HttpTarget, req: Request) -> Result<Response> {
 
     if !t.tls {
         let mut sock = sock;
-        write_request(&mut sock, &req, &host).map_err(|e| unreachable(&e))?;
-        return read_response(BufReader::new(sock), method).map_err(|e| unreachable(&e));
+        let sent = write_request(&mut sock, &req, &host);
+        if sent.is_err() {
+            sock.set_read_timeout(Some(LATE_ANSWER))?;
+        }
+        return answer(sent, || read_response(BufReader::new(sock), method), &|e| unreachable(e));
     }
 
     let name = rustls::pki_types::ServerName::try_from(t.host.clone())
         .map_err(|_| PhError::new(format!("«{}»: неверное имя сервера", t.host)))?;
     let conn = rustls::ClientConnection::new(tls_config()?, name).map_err(|e| unreachable(&e))?;
     let mut tls = rustls::StreamOwned::new(conn, sock);
-    write_request(&mut tls, &req, &host).map_err(|e| unreachable(&e))?;
+    let sent = write_request(&mut tls, &req, &host);
+    if sent.is_err() {
+        tls.sock.set_read_timeout(Some(LATE_ANSWER))?;
+        return answer(sent, || read_response(BufReader::new(TlsRead(tls)), method), &|e| unreachable(e));
+    }
     read_response(BufReader::new(tls), method).map_err(|e| unreachable(&e))
 }
 
@@ -157,14 +205,21 @@ fn send_ssh(target: &str, req: Request) -> Result<Response> {
     let stdout = child.stdout.take().expect("stdout");
     match read_response(BufReader::new(stdout), method) {
         Ok(mut resp) => {
-            let _ = writer.join();
+            if let Ok(Err(SendError::File(e))) = writer.join() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e.into());
+            }
             let body = std::mem::replace(&mut resp.body, Box::new(io::empty()));
             resp.body = Box::new(SshBody { body, child: Some(child), err_thread: Some(err_thread) });
             Ok(resp)
         }
         Err(e) => {
-            let _ = writer.join();
+            let sent = writer.join();
             let status = child.wait().ok();
+            if let Ok(Err(SendError::File(e))) = sent {
+                return Err(e.into());
+            }
             let _ = err_thread.join();
             let text = stderr.lock().map(|s| String::from_utf8_lossy(&s).trim().to_string()).unwrap_or_default();
             Err(ssh_error(target, status.and_then(|s| s.code()), &text, &e))
@@ -252,6 +307,23 @@ mod tests {
         std::env::set_var("PH_SSH", &denied);
         let err = send_ssh("root@x", Request::new("GET", "/admin/status")).err().unwrap();
         assert!(err.message.contains("ssh-ключ"), "{}", err.message);
+
+        // сервер отказал, не дочитав тело: виден его ответ, а не обрыв отправки
+        let big = dir.join("big.zip");
+        std::fs::write(&big, vec![0u8; 8 << 20]).unwrap();
+        let send = |path: std::path::PathBuf| {
+            Request::new("POST", "/x").body(crate::http::Body::File { path, content_type: "application/zip" })
+        };
+        let refuse = fake_ssh(&dir, r"head -n 1 > /dev/null; printf 'HTTP/1.1 401 No\r\nContent-Length: 2\r\n\r\nno'");
+        std::env::set_var("PH_SSH", &refuse);
+        assert_eq!(send_ssh("root@x", send(big)).unwrap().status, 401);
+        // свой файл не открылся: ответа сервера не ждать
+        let started = std::time::Instant::now();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let t = HttpTarget::parse(&format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port())).unwrap();
+        let err = send_http(&t, send(dir.join("нет.zip"))).err().unwrap();
+        assert!(err.message.contains("нет.zip"), "{}", err.message);
+        assert!(started.elapsed() < Duration::from_secs(5));
 
         std::env::remove_var("PH_SSH");
         let _ = std::fs::remove_dir_all(&dir);

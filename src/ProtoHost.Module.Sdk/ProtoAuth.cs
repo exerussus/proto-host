@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace ProtoHost.Module;
@@ -18,6 +19,9 @@ public static class ProtoAuth
 {
     private const string PlayerItem = "proto.player";
 
+    /// <summary>Вход открыт всем, а тело читается в память до проверок — больше deviceId со служебным ему не нужно.</summary>
+    private const int MaxLoginBody = 4 * 1024;
+
     public static WebApplication MapProtoAuth(this WebApplication app)
     {
         app.MapPost("/auth/anon", (AnonLoginRequest request, PlayerTokens tokens) =>
@@ -27,7 +31,7 @@ public static class ProtoAuth
 
             string playerId = "anon:" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(request.DeviceId)))[..24].ToLowerInvariant();
             return Results.Json(new LoginResult(tokens.Issue(playerId), playerId));
-        });
+        }).WithMetadata(new RequestSizeLimitAttribute(MaxLoginBody));
         return app;
     }
 

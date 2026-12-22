@@ -86,6 +86,7 @@ cat > "$MOD/run.sh" <<'SH'
 echo "старт $PROTO_MODULE порт $PROTO_PORT секрет ${GREETING:-нет}"
 echo "привет" > "$PROTO_DATA/hello.txt"
 id -un > "$PROTO_DATA/whoami.txt"
+[ -n "${CHILD:-}" ] && { (trap '' TERM; exec sleep 98765) & (setsid sh -c "trap '' TERM; exec sleep 98765" &) ; }
 [ -n "${CRASH:-}" ] && { echo "падаю"; exit 3; }
 [ -n "${HOG:-}" ] && exec python3 -c "import time; b = bytearray(300 * 1024 * 1024); time.sleep(600)"
 exec python3 -m http.server "$PROTO_PORT" --bind 127.0.0.1 --directory "$PROTO_DATA"
@@ -126,7 +127,6 @@ step "свои домены"
 ph domain echo echo.example.com | grep_q 'echo.example.com:8443' || fail "domain add"
 grep -q '"echo.example.com"' "$PROTOHOST_ROOT/caddy.json" || fail "домен не в caddy.json"
 expect_fail 'адрес самого хоста' "домен хоста принят" "$BIN/ph" domain echo api.test
-http_get "http://127.0.0.1:$PORT/internal/tls-ask?domain=echo.example.com" >/dev/null
 ph domain echo --remove echo.example.com >/dev/null
 grep -q '"echo.example.com"' "$PROTOHOST_ROOT/caddy.json" && fail "домен не снят"
 
@@ -134,6 +134,8 @@ step "бэкап и восстановление"
 ph backup echo "$T/b.zip" | grep_q 'сохранено' || fail "backup"
 python3 -c "import zipfile;n=zipfile.ZipFile('$T/b.zip').namelist();assert 'hello.txt' in n,n" || fail "в бэкапе нет данных"
 echo "испорчено" > "$PROTOHOST_ROOT/modules/echo/data/hello.txt"
+rm -rf "$PROTOHOST_ROOT/trash"   # корзину могли удалить ради места
+expect_fail 'нужен --yes' "restore --json без --yes" "$BIN/ph" --json restore echo "$T/b.zip"
 ph restore echo "$T/b.zip" --yes | grep_q 'работает' || fail "restore"
 grep -q 'привет' "$PROTOHOST_ROOT/modules/echo/data/hello.txt" || fail "данные не восстановлены"
 ls "$PROTOHOST_ROOT/trash" | grep_q 'echo-data-' || fail "прежние данные не в корзине"
@@ -141,6 +143,52 @@ ls "$PROTOHOST_ROOT/trash" | grep_q 'echo-data-' || fail "прежние дан�
 step "второй выпуск и откат"
 ph deploy echo "$MOD" | grep_q 'выпуск 2' || fail "deploy 2"
 ph rollback echo | grep_q 'выпуск 1' || fail "rollback"
+
+[ -d "$PROTOHOST_ROOT/modules/echo/releases/2" ] || fail "откат удалил выпуск"
+
+step "потомки модуля не переживают остановку"
+ph secret echo CHILD=1 >/dev/null; wait_running echo; sleep 0.5
+pgrep -u ph-echo -f 'sleep 98765' >/dev/null || fail "потомки не запустились"
+ph off echo >/dev/null
+ALIVE="$(ps -u ph-echo -o stat=,args= | grep -v '^Z' || true)"
+[ -z "$ALIVE" ] || fail "после off живы процессы модуля: $ALIVE"
+ph secret echo CHILD= >/dev/null; ph on echo >/dev/null; wait_running echo
+
+step "остановка: каждый процесс получает просьбу завершиться один раз и успевает дописать"
+SAVE="$T/saver"; mkdir -p "$SAVE"
+echo '{"id":"saver","name":"saver","cmd":"run.sh","memoryMb":64}' > "$SAVE/module.json"
+cat > "$SAVE/run.sh" <<'SH'
+#!/bin/sh
+save='import os,signal,sys,time
+def f(*a):
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    time.sleep(1); open(os.environ["PROTO_DATA"]+"/"+sys.argv[1],"w").write("ok"); sys.exit()
+signal.signal(signal.SIGTERM,f)
+open(os.environ["PROTO_DATA"]+"/ready-"+sys.argv[1],"w").close()
+while True: time.sleep(5)'
+setsid python3 -c "$save" own &
+python3 -c "$save" same &
+wait
+SH
+chmod +x "$SAVE/run.sh"
+ph deploy saver "$SAVE" >/dev/null
+D="$PROTOHOST_ROOT/modules/saver/data"
+for _ in $(seq 1 40); do [ -e "$D/ready-own" ] && [ -e "$D/ready-same" ] && break; sleep 0.25; done
+ph off saver >/dev/null
+[ -e "$D/same" ] || fail "потомок из той же группы не успел сохраниться"
+[ -e "$D/own" ] || fail "потомок из своей группы не успел сохраниться"
+ph remove saver --yes >/dev/null
+
+step "ссылки в данных и кэше модуля не уводят root наружу"
+mkdir -p "$T/foreign" && echo тайна > "$T/foreign/key" && chmod 600 "$T/foreign/key"
+ln -s "$T/foreign" "$PROTOHOST_ROOT/modules/echo/cache/link"; ln -s "$T/foreign/key" "$PROTOHOST_ROOT/modules/echo/data/link"
+chown root:root "$PROTOHOST_ROOT/modules/echo/cache"
+ph restart echo >/dev/null; wait_running echo
+[ "$(stat -c %U "$T/foreign")$(stat -c %U "$T/foreign/key")" = rootroot ] || fail "chown вышел за папку модуля"
+[ "$(stat -c %U "$PROTOHOST_ROOT/modules/echo/cache")" = ph-echo ] || fail "кэш не отдан модулю"
+ph backup echo "$T/b2.zip" >/dev/null
+python3 -c "import zipfile;z=zipfile.ZipFile('$T/b2.zip');assert 'link' not in z.namelist()" || fail "ссылка попала в бэкап"
+[ -z "$(ls -A "$PROTOHOST_ROOT/incoming")" ] || fail "в incoming остались файлы"
 
 step "падения: перезапуск с задержкой"
 ph secret echo CRASH=1 >/dev/null
@@ -159,6 +207,12 @@ done
 ph status | grep_q 'последняя ошибка: превышен лимит памяти' || fail "лимит памяти не сработал"
 ph secret echo HOG= >/dev/null
 wait_running echo
+
+step "испорченный host.json не заменяется настройками по умолчанию"
+cp "$PROTOHOST_ROOT/host.json" "$T/host.bak"; echo '{ испорчен' > "$PROTOHOST_ROOT/host.json"
+if "$BIN/protohost" init --domain api.test >/dev/null 2>&1; then fail "init принял испорченный host.json"; fi
+grep -q 'испорчен' "$PROTOHOST_ROOT/host.json" || fail "init переписал host.json"
+cat "$T/host.bak" > "$PROTOHOST_ROOT/host.json"
 
 step "самообновление вне /opt/proto-host отклоняется"
 mkdir -p "$T/upd" && cp "$BIN/protohost" "$BIN/ph" "$T/upd/"
@@ -182,9 +236,10 @@ R2="$PROTOHOST_ROOT/sites/land/releases/2"
 [ "$(stat -c %a "$R2/index.html")" = 644 ] && [ "$(stat -c %a "$R2/assets")" = 755 ] || fail "права релиза"
 python3 - "$PROTOHOST_ROOT/caddy.json" "$R2" <<'PY' || fail "сайт в caddy.json"
 import json, sys
-t = json.dumps(json.load(open(sys.argv[1])))
-assert '"/s/land/*"' in t and sys.argv[2] in t and '"X-Site"' in t and '"/old"' in t and '"/404.html"' in t
+t = json.dumps(json.load(open(sys.argv[1])), ensure_ascii=False)
+assert '"/s/land/*"' in t and "у сайта нет домена" in t and sys.argv[2] not in t
 PY
+echo "$OUT" | grep_q 'ph site domain land' || fail "сайт без домена: нет подсказки"
 echo '<h1>главная 2</h1>' > "$SITE/index.html"
 ph site publish land "$SITE" | grep_q 'релиз 3: .*отправлено 1 ' || fail "изменённый файл"
 mkdir -p "$T/site-add/v2" && echo v2 > "$T/site-add/v2/index.html"
@@ -203,10 +258,11 @@ python3 - "$PROTOHOST_ROOT/caddy.json" "$MPORT" <<'PY' || fail "домены с�
 import json, sys
 c = json.load(open(sys.argv[1])); routes = c["apps"]["http"]["servers"]["proto-host"]["routes"]
 hosts = [r["match"][0]["host"] for r in routes if "match" in r and "host" in r["match"][0]]
+t = json.dumps(c)
+assert '/releases/1' in t and '"X-Site"' in t and '"/old"' in t and '"/404.html"' in t
 assert ["land.example.com"] in hosts and ["www.land.example.com"] in hosts, hosts
 assert f'127.0.0.1:{sys.argv[2]}' in json.dumps(routes[[h for h in hosts].index(["land.example.com"])])
 PY
-http_get "http://127.0.0.1:$PORT/internal/tls-ask?domain=www.land.example.com" | grep_q '^200' || fail "tls-ask для сайта"
 
 step "сайт: публикация по ключу без доступа к серверу"
 KEYOUT="$(ph site key land new ci)"; SKEY="$(echo "$KEYOUT" | tail -n 1 | tr -d ' ')"
@@ -229,7 +285,11 @@ grep_q '"/s/land/\*"' "$PROTOHOST_ROOT/caddy.json" && fail "удалённый �
 
 step "выкл/вкл и удаление"
 ph off echo | grep_q 'остановлен' || fail "off"
-grep -q '"/m/echo/\*"' "$PROTOHOST_ROOT/caddy.json" && fail "выключенный модуль в маршрутах"
+python3 - "$PROTOHOST_ROOT/caddy.json" "$MPORT" <<'PY' || fail "выключенный модуль: нужен ответ 503"
+import json, sys
+t = json.dumps(json.load(open(sys.argv[1])))
+assert '"/m/echo/*"' in t and '"status_code": 503' in t and f'127.0.0.1:{sys.argv[2]}' not in t
+PY
 ph on echo >/dev/null; wait_running echo
 ph remove echo --yes | grep_q 'удалён' || fail "remove"
 ls "$PROTOHOST_ROOT/trash" | grep_q '^echo-2' || fail "модуль не в корзине"
@@ -305,8 +365,20 @@ assert req("POST", "/echo", "эхо", tok)[1].endswith(": эхо")
 PY
 [ -f "$PROTOHOST_ROOT/modules/echo-rs/data/module.db" ] || fail "база Rust-модуля не в PROTO_DATA"
 
+step "подстановки Caddy и незнакомые ключи"
+EVIL="$T/evil"; mkdir -p "$EVIL"; echo x > "$EVIL/index.html"
+echo '{ "headers": { "X-Key": "{file./etc/passwd}" } }' > "$EVIL/proto-site.json"
+expect_fail 'подстановки' "подстановка в настройках сайта принята" "$BIN/ph" site publish evil "$EVIL"
+rm "$EVIL/proto-site.json"
+expect_fail 'незнакомый ключ' "опечатка в ключе не замечена" "$BIN/ph" site publish evil "$EVIL" --ad
+expect_fail 'открытым текстом' "ключ ушёл бы по http" "$BIN/ph" login http://203.0.113.1 PHK-x --name bad
+
 step "профили"
 ph use old >/dev/null && ph status | grep_q 'echo-rs' || fail "use old"
+# прежний формат с открытым ключом: первая же команда переносит его в профиль
+echo "{\"server\":\"http://127.0.0.1:$PORT\",\"key\":\"$KEY\"}" > "$T/legacy.json"
+PH_CONFIG="$T/legacy.json" "$BIN/ph" status | grep_q 'echo-rs' || fail "прежний ph.json не читается"
+python3 -c "import json;d=json.load(open('$T/legacy.json'));assert 'key' not in d and d['profiles']['main']['key'],d" || fail "открытый ключ остался в ph.json"
 ph forget old >/dev/null && ph profiles | grep_q 's1' || fail "forget"
 
 printf '\nВСЁ ПРОШЛО\n'

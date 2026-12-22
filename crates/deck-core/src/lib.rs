@@ -4,8 +4,11 @@
 pub mod actions;
 pub mod agent;
 pub mod config;
+pub mod lock;
+pub mod output;
 pub mod recipes;
 pub mod ssh;
+pub mod trust;
 
 pub use actions::{Action, Level};
 pub use config::{DeckConfig, Server};

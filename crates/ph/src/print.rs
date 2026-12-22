@@ -72,13 +72,27 @@ pub fn json(v: &serde_json::Value) {
     println!("{}", serde_json::to_string_pretty(v).unwrap_or_default());
 }
 
-/// `20261203-0218` по UTC — для имён файлов.
+/// `20261203-021845` по UTC — для имён файлов.
 pub fn stamp_utc() -> String {
     let secs =
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
     let (y, mo, d) = civil(secs.div_euclid(86400));
     let rem = secs.rem_euclid(86400);
-    format!("{y:04}{mo:02}{d:02}-{:02}{:02}", rem / 3600, rem % 3600 / 60)
+    format!("{y:04}{mo:02}{d:02}-{:02}{:02}{:02}", rem / 3600, rem % 3600 / 60, rem % 60)
+}
+
+/// Имя файла, которого ещё нет: `<base>.<ext>`, `<base>-2.<ext>`, …
+/// Имя сразу занимается пустым файлом, чтобы его не выбрал параллельный ph.
+pub fn free_name(base: &str, ext: &str) -> std::io::Result<std::path::PathBuf> {
+    let mut n = 1;
+    loop {
+        let p = std::path::PathBuf::from(if n == 1 { format!("{base}.{ext}") } else { format!("{base}-{n}.{ext}") });
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
+            Ok(_) => return Ok(p),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// Дни от 1970-01-01 → (год, месяц, день); алгоритм Хиннанта.

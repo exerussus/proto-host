@@ -1,3 +1,4 @@
+using Microsoft.AspNetCore.Mvc;
 using ProtoHost.Module;
 
 // Минимальный модуль: проверка всей цепочки (выкатка → хост → Unity).
@@ -18,6 +19,6 @@ app.MapPost("/echo", async (HttpContext http, KvStore kv) =>
     int count = int.TryParse(kv.Get(scope, "echo-count"), out int n) ? n + 1 : 1;
     kv.Set(scope, "echo-count", count.ToString());
     return Results.Json(new { text, count, player = http.PlayerId() });
-}).RequirePlayer();
+}).RequirePlayer().WithMetadata(new RequestSizeLimitAttribute(64 * 1024)); // вход анонимный: тело — не больше 64 КБ
 
 app.Run();

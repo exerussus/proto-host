@@ -44,10 +44,6 @@ pub fn error(e: &HostError) -> Resp {
     json(e.status, &serde_json::json!({ "error": e.message }))
 }
 
-pub fn empty(status: u16) -> Resp {
-    Response::builder().status(status).body(full(Bytes::new())).expect("ответ")
-}
-
 /// Файл как тело ответа; `remove_after` — удалить файл, когда ответ отдан или брошен.
 pub async fn file(path: PathBuf, content_type: &str, remove_after: bool) -> HostResult<Resp> {
     let f = tokio::fs::File::open(&path).await?;
@@ -110,8 +106,16 @@ impl Drop for FileBody {
     }
 }
 
-/// Тело запроса в файл, не больше `limit` байт.
-pub async fn save_body(mut body: Incoming, path: &std::path::Path, limit: u64) -> HostResult<u64> {
+/// Тело запроса в файл, не больше `limit` байт. Не вышло — файла не остаётся.
+pub async fn save_body(body: Incoming, path: &std::path::Path, limit: u64) -> HostResult<u64> {
+    let r = write_body(body, path, limit).await;
+    if r.is_err() {
+        let _ = tokio::fs::remove_file(path).await;
+    }
+    r
+}
+
+async fn write_body(mut body: Incoming, path: &std::path::Path, limit: u64) -> HostResult<u64> {
     let mut f = tokio::fs::File::create(path).await?;
     let mut total = 0u64;
     while let Some(frame) = body.frame().await {
@@ -119,8 +123,6 @@ pub async fn save_body(mut body: Incoming, path: &std::path::Path, limit: u64) -
         if let Ok(data) = frame.into_data() {
             total += data.len() as u64;
             if total > limit {
-                drop(f);
-                let _ = tokio::fs::remove_file(path).await;
                 return Err(HostError { status: 413, message: format!("больше {} МБ", limit / 1024 / 1024) });
             }
             f.write_all(&data).await?;
@@ -204,7 +206,13 @@ where
     tokio::spawn(async move {
         let svc = hyper::service::service_fn(move |req| {
             let h = handler.clone();
-            async move { Ok::<_, std::convert::Infallible>(h(req).await) }
+            // отдельной задачей: клиент оборвал связь — начатая выкатка, бэкап или восстановление доходят до конца
+            async move {
+                let resp = tokio::spawn(h(req)).await;
+                Ok::<_, std::convert::Infallible>(
+                    resp.unwrap_or_else(|_| error(&HostError::internal("внутренняя ошибка хоста"))),
+                )
+            }
         });
         let _ = hyper::server::conn::http1::Builder::new()
             .keep_alive(true)

@@ -8,16 +8,45 @@ use crate::web::{self, Resp};
 use crate::{config, files};
 use hyper::body::Incoming;
 use hyper::{Method, Request};
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashSet};
+use std::sync::{Arc, Mutex};
 
 const MAX_UPLOAD: u64 = 1 << 30;
 const MAX_JSON: usize = 1 << 20;
+/// План публикации: до 50 000 файлов с путями и SHA-256.
+const MAX_PLAN: usize = 16 << 20;
 
 pub struct App {
     pub sup: Arc<Supervisor>,
     pub shutdown: Arc<tokio::sync::Notify>,
+    /// Больших планов публикации, принимаемых одновременно: каждый целиком в памяти.
+    pub big_plans: tokio::sync::Semaphore,
+    /// Сайты, чей большой план сейчас принимается по ключу: не больше одного на сайт, чтобы один ключ не занял все места.
+    pub planning: Mutex<HashSet<String>>,
 }
+
+/// Место сайта в `App::planning`.
+struct Planning<'a>(&'a Mutex<HashSet<String>>, String);
+
+impl<'a> Planning<'a> {
+    fn enter(set: &'a Mutex<HashSet<String>>, id: &str) -> HostResult<Planning<'a>> {
+        if set.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string()) {
+            return Ok(Planning(set, id.to_string()));
+        }
+        Err(HostError {
+            status: 429, message: format!("план сайта {id} уже отправляется — повторите позже")
+        })
+    }
+}
+
+impl Drop for Planning<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.1);
+    }
+}
+
+/// План принимается целиком за это время: медленная отправка не должна держать память.
+const PLAN_TIME: std::time::Duration = std::time::Duration::from_secs(120);
 
 impl App {
     pub async fn handle(self: Arc<Self>, req: Request<Incoming>, trusted: bool) -> Resp {
@@ -31,11 +60,6 @@ impl App {
         match (req.method(), path.as_str()) {
             (&Method::GET, "/") => web::text(200, format!("proto-host   {}", self.sup.env.config.public_url())),
             (&Method::GET, "/healthz") => web::text(200, "ok"),
-            // для конфигурации Caddy прежнего хоста (on_demand_tls): 200 — домен наш
-            (&Method::GET, "/internal/tls-ask") => {
-                let domain = web::query(&req, "domain").unwrap_or_default();
-                web::empty(if self.sup.is_known_domain(&domain) { 200 } else { 404 })
-            }
             _ if path.starts_with("/_sites/") => self.site_public(req, path).await,
             _ => match path.strip_prefix("/admin") {
                 Some(rest) if (rest.is_empty() || rest.starts_with('/')) && self.sup.env.config.admin_http => {
@@ -85,7 +109,7 @@ impl App {
                 ))
             }
             (Method::POST, ["modules", id, "deploy"]) => {
-                let zip = self.upload(req).await?;
+                let zip = self.upload(req, MAX_UPLOAD).await?;
                 let r = sup.deploy(id, &zip).await;
                 files::remove_file_quiet(&zip);
                 Ok(web::json(200, &r?))
@@ -132,7 +156,9 @@ impl App {
                         Ok(web::json(200, &sup.restore(id, &f).await?))
                     }
                     None => {
-                        let zip = self.upload(req).await?;
+                        // бэкап бывает больше выкатки: предел — место на диске
+                        let limit = files::disk_free(&sup.env.paths.incoming()) / 10 * 9;
+                        let zip = self.upload(req, limit).await?;
                         let r = sup.restore(id, &zip).await;
                         files::remove_file_quiet(&zip);
                         Ok(web::json(200, &r?))
@@ -145,8 +171,7 @@ impl App {
             }
             (Method::GET, ["sites", id]) => Ok(web::json(200, &sup.sites.status(id)?)),
             (Method::POST, ["sites", id, "plan"]) => {
-                let plan = self.json_body(req).await?;
-                Ok(web::json(200, &sup.sites.plan(id, plan, "admin")?))
+                Ok(web::json(200, &self.site_plan(req, id, "admin", false).await?))
             }
             (Method::POST, ["sites", id, "upload", upload]) => self.site_upload(req, id, upload).await,
             (Method::POST, ["sites", id, "commit", upload]) => Ok(web::json(200, &sup.site_commit(id, upload).await?)),
@@ -183,7 +208,10 @@ impl App {
                 Ok(web::json(200, &sup.sites.status(id)?))
             }
             (Method::GET, ["sites", id, "download"]) => {
-                let file = sup.sites.download(id)?;
+                let (me, id) = (sup.clone(), id.to_string());
+                let file = tokio::task::spawn_blocking(move || me.sites.download(&id))
+                    .await
+                    .map_err(|e| HostError::internal(e.to_string()))??;
                 web::file(file, "application/zip", true).await
             }
             (Method::DELETE, ["sites", id]) => {
@@ -191,7 +219,7 @@ impl App {
                 Ok(web::json(200, &serde_json::json!({ "ok": true })))
             }
             (Method::POST, ["self-update"]) => {
-                let zip = self.upload(req).await?;
+                let zip = self.upload(req, MAX_UPLOAD).await?;
                 let r = selfupdate::apply(&zip).await;
                 files::remove_file_quiet(&zip);
                 let release = r?;
@@ -206,8 +234,41 @@ impl App {
         }
     }
 
+    async fn site_plan(
+        &self,
+        req: Request<Incoming>,
+        id: &str,
+        by: &str,
+        public: bool,
+    ) -> HostResult<protohost_contracts::PlanAnswer> {
+        let declared: Option<usize> =
+            req.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok());
+        let plan = async {
+            if declared.is_some_and(|n| n <= MAX_JSON) {
+                return self.json_limited(req, MAX_JSON).await;
+            }
+            if !public {
+                return self.json_limited(req, MAX_PLAN).await;
+            }
+            let _one = Planning::enter(&self.planning, id)?;
+            let _slot = self.big_plans.acquire().await;
+            self.json_limited(req, MAX_PLAN).await
+        };
+        let plan = tokio::time::timeout(PLAN_TIME, plan)
+            .await
+            .map_err(|_| HostError {
+                status: 408, message: "план публикации не получен вовремя".into()
+            })??;
+        let (sup, id, by) = (self.sup.clone(), id.to_string(), by.to_string());
+        tokio::task::spawn_blocking(move || sup.sites.plan(&id, plan, &by))
+            .await
+            .map_err(|e| HostError::internal(e.to_string()))?
+    }
+
     async fn site_upload(&self, req: Request<Incoming>, id: &str, upload: &str) -> HostResult<Resp> {
-        let zip = self.upload(req).await?;
+        // до приёма тела: на чужую или устаревшую публикацию диск не тратится
+        self.sup.sites.check_upload(id, upload)?;
+        let zip = self.upload(req, MAX_UPLOAD).await?;
         let sup = self.sup.clone();
         let (id, upload, path) = (id.to_string(), upload.to_string(), zip.clone());
         // проверка по SHA-256 и сжатие — не в потоке обработки запросов
@@ -235,10 +296,7 @@ impl App {
                 s.keys.clear();
                 web::json(200, &s)
             }),
-            (Method::POST, ["plan"]) => match self.json_body(req).await {
-                Ok(plan) => sup.sites.plan(&id, plan, &by).map(|a| web::json(200, &a)),
-                Err(e) => Err(e),
-            },
+            (Method::POST, ["plan"]) => self.site_plan(req, &id, &by, true).await.map(|a| web::json(200, &a)),
             (Method::POST, ["upload", upload]) => self.site_upload(req, &id, upload).await,
             (Method::POST, ["commit", upload]) => sup.site_commit(&id, upload).await.map(|mut s| {
                 s.keys.clear();
@@ -249,14 +307,22 @@ impl App {
         result.unwrap_or_else(|e| web::error(&e))
     }
 
-    async fn upload(&self, req: Request<Incoming>) -> HostResult<std::path::PathBuf> {
+    async fn upload(&self, req: Request<Incoming>, limit: u64) -> HostResult<std::path::PathBuf> {
         let path = self.sup.env.paths.incoming().join(format!("upload-{}.zip", rand_suffix()));
-        web::save_body(req.into_body(), &path, MAX_UPLOAD).await?;
+        web::save_body(req.into_body(), &path, limit).await?;
         Ok(path)
     }
 
     async fn json_body<T: serde::de::DeserializeOwned>(&self, req: Request<Incoming>) -> HostResult<T> {
-        let bytes = web::read_body(req.into_body(), MAX_JSON).await?;
+        self.json_limited(req, MAX_JSON).await
+    }
+
+    async fn json_limited<T: serde::de::DeserializeOwned>(
+        &self,
+        req: Request<Incoming>,
+        limit: usize,
+    ) -> HostResult<T> {
+        let bytes = web::read_body(req.into_body(), limit).await?;
         serde_json::from_slice(&bytes).map_err(|e| HostError::bad(format!("неверный JSON: {e}")))
     }
 }

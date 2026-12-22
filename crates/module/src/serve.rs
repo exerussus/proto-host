@@ -38,11 +38,13 @@ async fn shutdown() {
 
 async fn cors(req: Request, next: Next) -> Response {
     let preflight = req.method() == Method::OPTIONS;
+    // какие заголовки просит страница, такие и разрешаются (как AllowAnyHeader в SDK на .NET)
+    let asked = req.headers().get("access-control-request-headers").filter(|_| preflight).cloned();
     let mut resp = if preflight { StatusCode::NO_CONTENT.into_response() } else { next.run(req).await };
     let h = resp.headers_mut();
     h.insert("access-control-allow-origin", HeaderValue::from_static("*"));
-    h.insert("access-control-allow-headers", HeaderValue::from_static("authorization, content-type"));
-    h.insert("access-control-allow-methods", HeaderValue::from_static("GET, POST, PUT, DELETE, OPTIONS"));
+    h.insert("access-control-allow-headers", asked.unwrap_or(HeaderValue::from_static("authorization, content-type")));
+    h.insert("access-control-allow-methods", HeaderValue::from_static("GET, POST, PUT, PATCH, DELETE, OPTIONS"));
     h.insert("access-control-max-age", HeaderValue::from_static("86400"));
     resp
 }

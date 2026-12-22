@@ -2,7 +2,7 @@
 //! id игрока — `anon:` + первые 24 знака hex(SHA-256(deviceId)). Защищённый обработчик принимает [`Player`].
 
 use crate::Proto;
-use axum::extract::{FromRequestParts, State};
+use axum::extract::{DefaultBodyLimit, FromRequestParts, State};
 use axum::http::request::Parts;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -26,12 +26,16 @@ struct LoginResult {
     player_id: String,
 }
 
+/// Вход открыт всем, а тело читается в память до проверок — больше deviceId со служебным ему не нужно.
+const MAX_LOGIN_BODY: usize = 4 * 1024;
+
 pub fn routes() -> Router<Proto> {
-    Router::new().route("/auth/anon", post(anon))
+    Router::new().route("/auth/anon", post(anon).layer(DefaultBodyLimit::max(MAX_LOGIN_BODY)))
 }
 
 async fn anon(State(p): State<Proto>, Json(req): Json<AnonLogin>) -> Response {
-    let n = req.device_id.chars().count();
+    // длина — в единицах UTF-16, как в SDK на .NET
+    let n = req.device_id.encode_utf16().count();
     if !(16..=128).contains(&n) {
         return error(StatusCode::BAD_REQUEST, "deviceId: от 16 до 128 символов");
     }

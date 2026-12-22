@@ -1,16 +1,23 @@
 //! Ключ-значение в SQLite модуля (таблица kv — как в SDK на .NET). Данные игрока — область `p:<id>`, общие —
-//! `global` (пишет только сам модуль). Значение — текст (обычно JSON) до 64 КБ.
+//! `global` (пишет только сам модуль). Значение — текст (обычно JSON) до 64К символов.
 
 use crate::auth::{error, Player};
 use crate::{Db, Proto};
-use axum::extract::{Path, State};
+use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 
 pub const GLOBAL: &str = "global";
-pub const MAX_VALUE_BYTES: usize = 64 * 1024;
+/// Предел значения — 64К символов (единиц UTF-16), как в SDK на .NET: сохранение, записанное одним, принимает другой.
+pub const MAX_VALUE_CHARS: usize = 64 * 1024;
+/// То же в байтах для латиницы; кириллица занимает вдвое больше и всё равно помещается.
+pub const MAX_VALUE_BYTES: usize = MAX_VALUE_CHARS;
+/// Предел на игрока: ключи, значения и по 64 байта на запись. Вход анонимный — без предела один клиент занял бы диск.
+pub const MAX_PLAYER_BYTES: i64 = 1024 * 1024;
+/// Столько занимают 64К единиц UTF-16 в UTF-8 в худшем случае.
+const MAX_BODY: usize = MAX_VALUE_CHARS * 3;
 
 #[derive(Clone)]
 pub struct Kv(Db);
@@ -63,6 +70,26 @@ impl Kv {
             .await
     }
 
+    /// Запись с пределом на всю область; `false` — места нет, ничего не изменено. Не увеличивать своё значение можно
+    /// и сверх предела: иначе прежние большие сохранения перестали бы обновляться.
+    pub async fn set_limited(&self, scope: &str, key: &str, value: &str, max_bytes: i64) -> rusqlite::Result<bool> {
+        let (s, k, v) = (scope.to_string(), key.to_string(), value.to_string());
+        self.0
+            .call(move |c| {
+                c.execute(
+                    "INSERT INTO kv (scope, key, value, updated) SELECT ?1, ?2, ?3, ?4 WHERE
+                        (SELECT COALESCE(SUM(LENGTH(CAST(value AS BLOB)) + LENGTH(key) + 64), 0)
+                            FROM kv WHERE scope = ?1 AND key <> ?2) + LENGTH(CAST(?3 AS BLOB)) + LENGTH(?2) + 64 <= ?5
+                        OR LENGTH(CAST(?3 AS BLOB)) <=
+                            (SELECT LENGTH(CAST(value AS BLOB)) FROM kv WHERE scope = ?1 AND key = ?2)
+                     ON CONFLICT (scope, key) DO UPDATE SET value = excluded.value, updated = excluded.updated",
+                    rusqlite::params![s, k, v, now(), max_bytes],
+                )
+                .map(|n| n > 0)
+            })
+            .await
+    }
+
     pub async fn delete(&self, scope: &str, key: &str) -> rusqlite::Result<bool> {
         let (s, k) = (scope.to_string(), key.to_string());
         self.0.call(move |c| c.execute("DELETE FROM kv WHERE scope = ?1 AND key = ?2", [&s, &k]).map(|n| n > 0)).await
@@ -83,7 +110,7 @@ impl Kv {
 pub fn routes() -> Router<Proto> {
     Router::new()
         .route("/kv/me", get(list))
-        .route("/kv/me/{key}", get(read).put(write).delete(remove))
+        .route("/kv/me/{key}", get(read).put(write).delete(remove).layer(DefaultBodyLimit::max(MAX_BODY)))
         .route("/kv/global/{key}", get(global))
 }
 
@@ -121,11 +148,12 @@ async fn write(State(p): State<Proto>, Player(id): Player, Path(key): Path<Strin
     if !is_valid_key(&key) {
         return bad_key();
     }
-    if body.len() > MAX_VALUE_BYTES {
+    if body.len() > MAX_VALUE_CHARS && body.encode_utf16().count() > MAX_VALUE_CHARS {
         return error(StatusCode::PAYLOAD_TOO_LARGE, "значение длиннее 64 КБ");
     }
-    match p.kv.set(&player_scope(&id), &key, &body).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+    match p.kv.set_limited(&player_scope(&id), &key, &body, MAX_PLAYER_BYTES).await {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => error(StatusCode::PAYLOAD_TOO_LARGE, "у игрока больше 1 МБ данных"),
         Err(e) => db_error(e),
     }
 }

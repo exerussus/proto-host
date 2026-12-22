@@ -9,7 +9,7 @@ use protohost_contracts::{
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::io::{BufRead, Write};
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
 
 pub const HELP: &str = "\
@@ -47,6 +47,7 @@ ph — управление proto-host.
   -s <имя>, --server <имя>       выполнить на другом сервере, не меняя текущий
   --json                         ответ как JSON (для программ и агентов)
   --yes                          не спрашивать подтверждение
+Адрес http:// (без шифрования) принимается только для этой же машины; PH_ALLOW_HTTP=1 — разрешить и другие.
 ";
 
 /// Флаги, общие для всех команд.
@@ -57,12 +58,17 @@ pub struct Global {
     pub yes: bool,
 }
 
-/// Вынимает общие флаги из любого места строки.
+/// Вынимает общие флаги из любого места строки. Команда для сервера (`server exec <имя> …`) дальше не разбирается:
+/// `-y` или `-s` в ней — её собственные.
 pub fn split_globals(args: Vec<String>) -> Result<(Global, Vec<String>)> {
     let mut g = Global::default();
-    let mut rest = Vec::new();
+    let mut rest: Vec<String> = Vec::new();
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
+        if rest.len() >= 3 && matches!(rest[0].as_str(), "server" | "servers") && rest[1] == "exec" {
+            rest.push(a);
+            continue;
+        }
         match a.as_str() {
             "--json" => g.json = true,
             "--yes" | "-y" => g.yes = true,
@@ -70,15 +76,20 @@ pub fn split_globals(args: Vec<String>) -> Result<(Global, Vec<String>)> {
                 Some(v) => g.server = Some(v),
                 None => return Err(PhError::usage(format!("{a} <имя сервера>"))),
             },
-            _ if a.starts_with("--server=") => g.server = Some(a["--server=".len()..].to_string()),
+            _ if a.starts_with("--server=") || a.starts_with("-s=") => {
+                g.server = a.split_once('=').map(|(_, v)| v.to_string());
+            }
             _ => rest.push(a),
         }
     }
     Ok((g, rest))
 }
 
-/// Вынимает `--имя значение`.
-fn take_option(args: &mut Vec<String>, name: &str) -> Result<Option<String>> {
+/// Вынимает `--имя значение` или `--имя=значение`.
+pub fn take_option(args: &mut Vec<String>, name: &str) -> Result<Option<String>> {
+    if let Some(i) = args.iter().position(|a| a.strip_prefix(name).is_some_and(|r| r.starts_with('='))) {
+        return Ok(Some(args.remove(i)[name.len() + 1..].to_string()));
+    }
     let Some(i) = args.iter().position(|a| a == name) else { return Ok(None) };
     if i + 1 >= args.len() {
         return Err(PhError::usage(format!("{name} <значение>")));
@@ -88,12 +99,28 @@ fn take_option(args: &mut Vec<String>, name: &str) -> Result<Option<String>> {
     Ok(Some(value))
 }
 
+/// Незнакомый ключ — ошибка: опечатка не должна молча менять смысл команды. `--имя=` в списке — ключ со значением.
+pub fn only_flags(args: &[String], known: &[&str]) -> Result<()> {
+    let unknown = args.iter().find(|a| {
+        let name = a.split('=').next().unwrap_or("");
+        let fits = |k: &&str| k.strip_suffix('=').map_or(*k == a.as_str(), |k| k == name);
+        name.len() > 1 && name.starts_with('-') && !known.iter().any(fits)
+    });
+    match unknown {
+        Some(a) => Err(PhError {
+            message: format!("незнакомый ключ «{}»", a.split('=').next().unwrap_or(a)), code: 2
+        }),
+        None => Ok(()),
+    }
+}
+
 pub fn run(g: Global, mut args: Vec<String>) -> Result<()> {
     if args.is_empty() || matches!(args[0].as_str(), "help" | "-h" | "--help") {
         print!("{HELP}");
         return Ok(());
     }
     let command = args.remove(0);
+    PhConfig::drop_plain_key();
     match command.as_str() {
         "version" | "--version" | "-V" => {
             println!("ph {}", env!("CARGO_PKG_VERSION"));
@@ -108,15 +135,18 @@ pub fn run(g: Global, mut args: Vec<String>) -> Result<()> {
             let args = if command == "servers" && args.is_empty() { vec!["list".to_string()] } else { args };
             crate::server::run(&g, args)
         }
-        "agent" => crate::server::agent(args),
+        "agent" => crate::server::agent(&g, args),
         "site" | "sites" => {
-            let config = PhConfig::load()?;
-            let api = match config.pick(g.server.as_deref()) {
-                Ok((_, profile)) => Some(Api::for_profile(&profile)?),
-                Err(_) => local_api(&g, &config),
+            // сервер нужен не всякой команде: справка и публикация по ключу сайта обходятся без профиля
+            let api = || -> Result<Api> {
+                let config = PhConfig::load()?;
+                match config.pick(g.server.as_deref()) {
+                    Ok((_, profile)) => Api::for_profile(&profile),
+                    Err(e) => local_api(&g, &config).ok_or(e),
+                }
             };
             let args = if command == "sites" && args.is_empty() { vec!["list".to_string()] } else { args };
-            crate::site::run(&g, api.as_ref(), args)
+            crate::site::run(&g, &api, args)
         }
         _ => {
             let config = PhConfig::load()?;
@@ -130,6 +160,14 @@ pub fn run(g: Global, mut args: Vec<String>) -> Result<()> {
 }
 
 fn module_command(g: &Global, api: &Api, command: &str, args: Vec<String>) -> Result<()> {
+    only_flags(
+        &args,
+        match command {
+            "domain" => &["--remove"],
+            "restore" => &["--from="],
+            _ => &[],
+        },
+    )?;
     match command {
         "status" => {
             let v = api.get("/admin/status")?;
@@ -181,11 +219,8 @@ fn module_command(g: &Global, api: &Api, command: &str, args: Vec<String>) -> Re
         "backup" => {
             need(&args, 1, "ph backup <id> [файл.zip]")?;
             let id = id(&args[0])?;
-            let file = match args.get(1) {
-                Some(f) => PathBuf::from(f),
-                None => PathBuf::from(format!("{id}-{}.zip", print::stamp_utc())),
-            };
-            let size = api.download(&format!("/admin/modules/{id}/backup"), &file)?;
+            let base = format!("{id}-{}", print::stamp_utc());
+            let (file, size) = api.download_named(&format!("/admin/modules/{id}/backup"), args.get(1), &base)?;
             let full = std::fs::canonicalize(&file).unwrap_or(file);
             if g.json {
                 print::json(&json!({ "file": full.display().to_string(), "bytes": size }));
@@ -222,9 +257,11 @@ fn module_command(g: &Global, api: &Api, command: &str, args: Vec<String>) -> Re
                 "ph restore <id> <файл.zip> | ph restore <id> --from <имя>",
             )?;
             let id = id(&args[0])?;
-            if !g.yes && !g.json {
-                print!("Данные модуля {id} будут заменены (прежние уйдут в корзину на сервере). Введите id ещё раз: ");
-                let _ = std::io::stdout().flush();
+            if !g.yes && g.json {
+                return Err(PhError::usage("restore заменяет данные модуля: вместе с --json нужен --yes"));
+            }
+            if !g.yes {
+                eprint!("Данные модуля {id} будут заменены (прежние уйдут в корзину на сервере). Введите id ещё раз: ");
                 let mut line = String::new();
                 let _ = std::io::stdin().lock().read_line(&mut line);
                 if line.trim() != id {
@@ -251,8 +288,7 @@ fn module_command(g: &Global, api: &Api, command: &str, args: Vec<String>) -> Re
             need(&args, 1, "ph remove <id>")?;
             let id = id(&args[0])?;
             if !g.yes {
-                print!("Удалить модуль {id}? Данные останутся в корзине на сервере. Введите id ещё раз: ");
-                let _ = std::io::stdout().flush();
+                eprint!("Удалить модуль {id}? Данные останутся в корзине на сервере. Введите id ещё раз: ");
                 let mut line = String::new();
                 let _ = std::io::stdin().lock().read_line(&mut line);
                 if line.trim() != id {
@@ -285,7 +321,9 @@ fn module_command(g: &Global, api: &Api, command: &str, args: Vec<String>) -> Re
             Ok(())
         }
         _ => {
-            print!("{HELP}");
+            if !g.json {
+                print!("{HELP}");
+            }
             Err(PhError::usage(format!("нет команды «{command}»")))
         }
     }
@@ -309,25 +347,43 @@ fn local_api(_g: &Global, _config: &PhConfig) -> Option<Api> {
 
 fn login(g: &Global, mut args: Vec<String>) -> Result<()> {
     let name = take_option(&mut args, "--name")?;
+    only_flags(&args, &[])?;
     need(&args, 2, "ph login <адрес> <ключ> [--name <имя>]")?;
     let url = HttpTarget::parse(&args[0])?.url();
     let key = args[1].trim().to_string();
 
-    let mut config = PhConfig::load()?;
-    let name = profile_name(&config, name)?;
+    let before = PhConfig::load()?;
+    let auto = name.is_none();
+    let name = profile_name(&before, name)?;
     let status: HostStatus = typed(&Api::https(&url, &key)?.get("/admin/status")?)?;
 
-    config.profiles.insert(name.clone(), Profile { url, ssh: String::new(), key: protect::protect(&key)? });
-    config.current = name.clone();
-    config.save()?;
+    let profile = Profile { url, ssh: String::new(), key: protect::protect(&key)? };
+    PhConfig::update(|c| {
+        if auto && !same_server(c.profiles.get(&name), before.profiles.get(&name)) {
+            fail!("пока шёл вход, сервер «{name}» запомнила другая команда — повторите с --name <имя>");
+        }
+        c.profiles.insert(name.clone(), profile);
+        c.current = name.clone();
+        Ok(())
+    })?;
     report_saved(g, &name, &status)
+}
+
+/// Тот же сервер с тем же ключом. Шифрованный ключ сравнивать нельзя: DPAPI каждый раз шифрует по-разному.
+fn same_server(a: Option<&Profile>, b: Option<&Profile>) -> bool {
+    let key = |p: &Profile| protect::unprotect(&p.key).unwrap_or_else(|_| p.key.clone());
+    match (a, b) {
+        (Some(a), Some(b)) => a.url == b.url && a.ssh == b.ssh && key(a) == key(b),
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 fn connect(g: &Global, mut args: Vec<String>) -> Result<()> {
     let url = take_option(&mut args, "--url")?;
+    only_flags(&args, &[])?;
     need(&args, 2, "ph connect <имя> <ssh-цель> [--url <адрес>]")?;
-    let mut config = PhConfig::load()?;
-    let name = profile_name(&config, Some(args[0].clone()))?;
+    let name = profile_name(&PhConfig::load()?, Some(args[0].clone()))?;
     let ssh = args[1].trim().to_string();
     if ssh.is_empty() || ssh.starts_with('-') || ssh.contains(char::is_whitespace) {
         fail!("«{ssh}»: нужна цель ssh вида root@203.0.113.5 или имя из ~/.ssh/config");
@@ -337,9 +393,11 @@ fn connect(g: &Global, mut args: Vec<String>) -> Result<()> {
         Some(u) => HttpTarget::parse(&u)?.url(),
         None => status.url.clone(),
     };
-    config.profiles.insert(name.clone(), Profile { url, ssh, key: String::new() });
-    config.current = name.clone();
-    config.save()?;
+    PhConfig::update(|c| {
+        c.profiles.insert(name.clone(), Profile { url, ssh, key: String::new() });
+        c.current = name.clone();
+        Ok(())
+    })?;
     report_saved(g, &name, &status)
 }
 
@@ -394,10 +452,11 @@ fn profiles(g: &Global) -> Result<()> {
 
 fn use_profile(g: &Global, args: &[String]) -> Result<()> {
     need(args, 1, "ph use <имя>")?;
-    let mut config = PhConfig::load()?;
-    let (name, _) = config.pick(Some(&args[0]))?;
-    config.current = name.clone();
-    config.save()?;
+    let name = PhConfig::update(|c| {
+        let (name, _) = c.pick(Some(&args[0]))?;
+        c.current = name.clone();
+        Ok(name)
+    })?;
     if g.json {
         print::json(&json!({ "current": name }));
     } else {
@@ -408,20 +467,21 @@ fn use_profile(g: &Global, args: &[String]) -> Result<()> {
 
 fn forget(g: &Global, args: &[String]) -> Result<()> {
     need(args, 1, "ph forget <имя>")?;
-    let mut config = PhConfig::load()?;
-    if config.profiles.remove(&args[0]).is_none() {
-        fail!("нет сервера «{}»", args[0]);
-    }
-    if config.current == args[0] {
-        config.current = config.profiles.keys().next().cloned().unwrap_or_default();
-    }
-    config.save()?;
+    let current = PhConfig::update(|c| {
+        if c.profiles.remove(&args[0]).is_none() {
+            fail!("нет сервера «{}»", args[0]);
+        }
+        if c.current == args[0] {
+            c.current = c.profiles.keys().next().cloned().unwrap_or_default();
+        }
+        Ok(c.current.clone())
+    })?;
     if g.json {
-        print::json(&json!({ "current": config.current }));
-    } else if config.current.is_empty() {
+        print::json(&json!({ "current": current }));
+    } else if current.is_empty() {
         println!("забыт; серверов не осталось");
     } else {
-        println!("забыт; текущий сервер: {}", config.current);
+        println!("забыт; текущий сервер: {current}");
     }
     Ok(())
 }
@@ -534,7 +594,12 @@ mod tests {
         assert_eq!(g.server.as_deref(), Some("s1"));
         assert!(g.yes);
         assert_eq!(rest, s(&["remove", "echo"]));
+        assert_eq!(split_globals(s(&["remove", "x", "-s=s2"])).unwrap().0.server.as_deref(), Some("s2"));
         assert!(split_globals(s(&["status", "-s"])).is_err());
+        let (g, rest) =
+            split_globals(s(&["--json", "server", "exec", "s1", "apt-get", "-y", "-s", "x", "--json"])).unwrap();
+        assert!(g.json && !g.yes && g.server.is_none());
+        assert_eq!(rest, s(&["server", "exec", "s1", "apt-get", "-y", "-s", "x", "--json"]));
     }
 
     #[test]
@@ -543,5 +608,14 @@ mod tests {
         assert_eq!(take_option(&mut a, "--name").unwrap().as_deref(), Some("s1"));
         assert_eq!(a, s(&["https://x", "KEY"]));
         assert_eq!(take_option(&mut a, "--url").unwrap(), None);
+        let mut a = s(&["x", "--url=https://y"]);
+        assert_eq!(take_option(&mut a, "--url").unwrap().as_deref(), Some("https://y"));
+        for typo in ["--adds", "--add=1", "-add", "-x=1"] {
+            assert!(only_flags(&s(&["echo", typo]), &["--add"]).is_err(), "{typo}");
+        }
+        assert!(only_flags(&s(&["echo", "--add", "A=--b"]), &["--add"]).is_ok());
+        assert!(only_flags(&s(&["x", "--key=K", "--url", "u"]), &["--key=", "--url="]).is_ok());
+        let e = only_flags(&s(&["x", "--kye=SECRET"]), &["--key="]).unwrap_err();
+        assert!(!e.message.contains("SECRET"));
     }
 }

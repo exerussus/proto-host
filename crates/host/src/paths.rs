@@ -71,6 +71,14 @@ impl HostPaths {
         self.backups_root().join(id)
     }
 
+    /// Новое имя в корзине. Саму корзину могли удалить ради места — она создаётся.
+    pub fn trash_entry(&self, name: &str) -> std::io::Result<PathBuf> {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(self.trash())?;
+        let (stamp, suffix) = (crate::clock::file_stamp(), crate::supervisor::rand_suffix());
+        Ok(self.trash().join(format!("{name}-{stamp}-{}", &suffix[..6])))
+    }
+
     pub fn ensure_base(&self) -> std::io::Result<()> {
         for dir in [self.root.clone(), self.modules(), self.incoming(), self.trash(), self.backups_root()] {
             std::fs::create_dir_all(dir)?;

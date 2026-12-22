@@ -42,6 +42,10 @@ struct UiConfirm {
 
 impl Confirm for UiConfirm {
     fn confirm(&self, text: &str) -> bool {
+        self.confirm_until(text, &|| false)
+    }
+
+    fn confirm_until(&self, text: &str, cancelled: &dyn Fn() -> bool) -> bool {
         if self.pending.auto_left().is_some() {
             let _ = self.app.emit("agent-auto-pass", json!({ "text": text }));
             return true;
@@ -52,7 +56,14 @@ impl Confirm for UiConfirm {
             m.insert(id, tx);
         }
         let _ = self.app.emit("agent-ask", json!({ "id": id, "text": text }));
-        let answer = rx.recv_timeout(Duration::from_secs(600)).unwrap_or(false);
+        let until = Instant::now() + Duration::from_secs(600);
+        let answer = loop {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(yes) => break yes,
+                Err(mpsc::RecvTimeoutError::Timeout) if !cancelled() && Instant::now() < until => {}
+                Err(_) => break false,
+            }
+        };
         if let Ok(mut m) = self.pending.asks.lock() {
             m.remove(&id);
         }
@@ -99,11 +110,11 @@ pub fn start(app: AppHandle, pending: Pending) {
     let mut cfg = efc_core::server::ServerConfig::new(&channel, "deck", env!("CARGO_PKG_VERSION"));
     cfg.title = "Deck: серверы, proto-host, команды".into();
     cfg.how_to_start = "Открыть Deck на ПК пользователя (или ph agent serve)".into();
-    let agent = Agent {
-        config_path: path,
-        ph,
-        confirm: Arc::new(UiConfirm { app: app.clone(), pending: pending.clone() }),
-        observer: Some(Arc::new(UiObserver { app, next: AtomicU64::new(0) })),
+    let confirm = Arc::new(UiConfirm { app: app.clone(), pending: pending.clone() });
+    let observer = Arc::new(UiObserver { app, next: AtomicU64::new(0) });
+    let agent = match Agent::new(path, ph, confirm, Some(observer)) {
+        Ok(a) => a,
+        Err(e) => return set(json!({ "ok": false, "error": e })),
     };
     match efc_core::server::Server::start(cfg, Arc::new(agent)) {
         Ok(server) => {

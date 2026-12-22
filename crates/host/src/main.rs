@@ -122,7 +122,14 @@ fn init(paths: &HostPaths, args: &[String]) -> i32 {
         eprintln!("{}: {e}", paths.root.display());
         return 1;
     }
-    let mut c = files::read_json::<HostConfig>(&paths.config()).ok().flatten().unwrap_or_default();
+    // испорченный файл не заменяется настройками по умолчанию: пропали бы ключ, порт и копии бэкапов
+    let mut c = match files::read_json::<HostConfig>(&paths.config()) {
+        Ok(c) => c.unwrap_or_default(),
+        Err(e) => {
+            eprintln!("{e}\nФайл не изменён: исправьте его или уберите, если настройки не нужны.");
+            return 1;
+        }
+    };
     c.domain = domain;
     if let Some(p) = option(args, "--public-port") {
         match p.parse() {
@@ -180,7 +187,13 @@ fn caddy_config(paths: &HostPaths) -> i32 {
         eprintln!("Хост не настроен: protohost init --domain <домен>");
         return 2;
     };
-    let env = Arc::new(RunEnv { paths: paths.clone(), config: Arc::new(c), isolate: false, cgroups: None });
+    let env = Arc::new(RunEnv {
+        paths: paths.clone(),
+        config: Arc::new(c),
+        isolate: false,
+        cgroups: None,
+        stopping: Default::default(),
+    });
     let sup = Supervisor::new(env);
     sup.load_without_start();
     let config = sup.caddy_config();
@@ -205,6 +218,16 @@ fn run(paths: HostPaths) -> i32 {
     if let Err(e) = paths.ensure_base() {
         eprintln!("{}: {e}", paths.root.display());
         return 1;
+    }
+    // остатки прерванных загрузок и снимков; только здесь: `init` запускают и при работающем хосте
+    if let Ok(rd) = std::fs::read_dir(paths.incoming()) {
+        for e in rd.flatten() {
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                files::remove_dir_quiet(&e.path());
+            } else {
+                files::remove_file_quiet(&e.path());
+            }
+        }
     }
     let root = isolation::is_root();
     let isolate = config.isolate && root;
@@ -237,11 +260,22 @@ fn run(paths: HostPaths) -> i32 {
         }
     };
     let config = Arc::new(config);
-    runtime.block_on(async move {
-        let env = Arc::new(RunEnv { paths: paths.clone(), config: config.clone(), isolate, cgroups });
+    let code = runtime.block_on(async move {
+        let env = Arc::new(RunEnv {
+            paths: paths.clone(),
+            config: config.clone(),
+            isolate,
+            cgroups,
+            stopping: Default::default(),
+        });
         let sup = Supervisor::new(env);
         let shutdown = Arc::new(tokio::sync::Notify::new());
-        let app = Arc::new(admin::App { sup: sup.clone(), shutdown: shutdown.clone() });
+        let app = Arc::new(admin::App {
+            sup: sup.clone(),
+            shutdown: shutdown.clone(),
+            big_plans: tokio::sync::Semaphore::new(4),
+            planning: Default::default(),
+        });
 
         // админ-сокет: только владелец (root)
         let socket = paths.admin_socket();
@@ -300,5 +334,8 @@ fn run(paths: HostPaths) -> i32 {
         sup.stop_all().await;
         let _ = std::fs::remove_file(&socket);
         0
-    })
+    });
+    // копия бэкапа на другой сервер может висеть долго — выход её не ждёт
+    runtime.shutdown_timeout(std::time::Duration::from_secs(5));
+    code
 }

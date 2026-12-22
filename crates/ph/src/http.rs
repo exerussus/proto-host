@@ -52,8 +52,25 @@ impl Request {
     }
 }
 
+/// Что сорвало отправку.
+#[derive(Debug)]
+pub enum SendError {
+    /// Свой файл не открылся или не читается: сервер тут ни при чём, и ждать его ответа незачем.
+    File(io::Error),
+    /// Соединение: сервер мог отказать, не дочитав тело, — тогда важен его ответ.
+    Net(io::Error),
+}
+
 /// Заголовок запроса и тело — в поток.
-pub fn write_request(w: &mut dyn Write, req: &Request, host: &str) -> io::Result<()> {
+pub fn write_request(w: &mut dyn Write, req: &Request, host: &str) -> std::result::Result<(), SendError> {
+    use SendError::{File, Net};
+    let named =
+        |path: &std::path::Path, e: io::Error| File(io::Error::new(e.kind(), format!("{}: {e}", path.display())));
+    // файл открывается до первого байта запроса
+    let mut file = match &req.body {
+        Body::File { path, .. } => Some((path, std::fs::File::open(path).map_err(|e| named(path, e))?)),
+        _ => None,
+    };
     let mut head = format!(
         "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: ph/{}\r\nAccept: */*\r\nConnection: close\r\n",
         req.method,
@@ -64,7 +81,7 @@ pub fn write_request(w: &mut dyn Write, req: &Request, host: &str) -> io::Result
     if let Some(key) = &req.bearer {
         head.push_str(&format!("Authorization: Bearer {key}\r\n"));
     }
-    match req.body.len()? {
+    match req.body.len().map_err(File)? {
         Some(n) => {
             head.push_str(&format!("Content-Length: {n}\r\n"));
             if let Some(ct) = req.body.content_type() {
@@ -75,16 +92,23 @@ pub fn write_request(w: &mut dyn Write, req: &Request, host: &str) -> io::Result
         None => {}
     }
     head.push_str("\r\n");
-    w.write_all(head.as_bytes())?;
+    w.write_all(head.as_bytes()).map_err(Net)?;
     match &req.body {
         Body::Empty => {}
-        Body::Bytes { data, .. } => w.write_all(data)?,
-        Body::File { path, .. } => {
-            let mut f = std::fs::File::open(path)?;
-            io::copy(&mut f, w)?;
+        Body::Bytes { data, .. } => w.write_all(data).map_err(Net)?,
+        Body::File { .. } => {
+            let mut buf = vec![0u8; 64 * 1024];
+            while let Some((path, f)) = &mut file {
+                match f.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => w.write_all(&buf[..n]).map_err(Net)?,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(named(path, e)),
+                }
+            }
         }
     }
-    w.flush()
+    w.flush().map_err(Net)
 }
 
 pub struct Response {
@@ -126,13 +150,18 @@ pub fn read_response<R: BufRead + Send + 'static>(mut r: R, method: &str) -> io:
     let mut chunked = false;
     loop {
         let h = read_line(&mut r, &mut line, &mut total)?;
+        if line.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "ответ оборвался посреди заголовков"));
+        }
         if h.is_empty() {
             break;
         }
         let Some((name, value)) = h.split_once(':') else { continue };
         let value = value.trim();
         match name.trim().to_ascii_lowercase().as_str() {
-            "content-length" => content_length = value.parse().ok(),
+            "content-length" => {
+                content_length = Some(value.parse().map_err(|_| bad(format!("неверный Content-Length «{value}»")))?)
+            }
             "transfer-encoding" => chunked = value.to_ascii_lowercase().contains("chunked"),
             _ => {}
         }
@@ -287,6 +316,8 @@ mod tests {
     fn garbage_is_error() {
         assert!(read_response(Cursor::new(&b"SSH-2.0-OpenSSH\r\n"[..]), "GET").is_err());
         assert!(read_response(Cursor::new(&b""[..]), "GET").is_err());
+        assert!(read_response(Cursor::new(&b"HTTP/1.1 200 OK\r\nContent-Type: a"[..]), "GET").is_err());
+        assert!(read_response(Cursor::new(&b"HTTP/1.1 200 OK\r\nContent-Type: a\r\n"[..]), "GET").is_err());
     }
 
     #[test]

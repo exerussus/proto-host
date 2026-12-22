@@ -59,6 +59,8 @@ fn write_zip(source: &Path, target: &Path) -> io::Result<()> {
                 stack.push(entry.path());
             } else if kind.is_file() {
                 files.push(entry.path());
+            } else {
+                eprintln!("пропущено (ссылка или не файл): {}", entry.path().display());
             }
         }
     }

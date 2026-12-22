@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
 
 namespace ProtoHost.Module;
 
@@ -18,6 +19,9 @@ namespace ProtoHost.Module;
 public static class ProtoTables
 {
     public const string TokenSecret = "EDITOR_TOKEN";
+
+    /// <summary>Токен команды лежит в самом теле, поэтому оно читается до проверки: предел — на одну строку таблицы.</summary>
+    private const int MaxCommandBody = 2 * 1024 * 1024;
 
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
@@ -44,8 +48,10 @@ public static class ProtoTables
 
         app.MapGet("/tables/{name}", (string name, TableStore store) => TableStore.IsValidName(name) ? Tsv(store, name) : BadName());
 
-        app.MapPost("/tables", (HttpContext http, TableStore store, ModuleContext module) => Execute(http, store, module, null));
-        app.MapPost("/tables/{name}", (string name, HttpContext http, TableStore store, ModuleContext module) => Execute(http, store, module, name));
+        app.MapPost("/tables", (HttpContext http, TableStore store, ModuleContext module) => Execute(http, store, module, null))
+            .WithMetadata(new RequestSizeLimitAttribute(MaxCommandBody));
+        app.MapPost("/tables/{name}", (string name, HttpContext http, TableStore store, ModuleContext module) => Execute(http, store, module, name))
+            .WithMetadata(new RequestSizeLimitAttribute(MaxCommandBody));
 
         app.MapPut("/tables/{name}", async (string name, HttpContext http, TableStore store, ModuleContext module) =>
         {
@@ -54,7 +60,7 @@ public static class ProtoTables
             using var reader = new StreamReader(http.Request.Body, Encoding.UTF8);
             string text = await reader.ReadToEndAsync();
             List<List<string>> grid = TableStore.ParseTsv(text);
-            await store.ReplaceAsync(name, grid);
+            if (!await store.ReplaceAsync(name, grid)) return Results.Json(new { ok = false, error = TableStore.TooBig }, statusCode: 413);
             return Results.Json(new { ok = true, rows = grid.Count, columns = TableStore.Width(grid) });
         });
 

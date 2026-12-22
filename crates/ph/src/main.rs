@@ -16,25 +16,30 @@ mod transport;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    // как у обычных утилит: закрытый конвейер (ph status | head) молча завершает процесс, а не роняет его
-    #[cfg(unix)]
-    // SAFETY: смена реакции на сигнал до запуска потоков.
-    unsafe {
-        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-    }
+    // Закрытый конвейер (ph status | head) завершает процесс молча. Не через SIGPIPE: тот убивал бы ph и тогда, когда
+    // сервер закрыл соединение посреди отправки, — вместо сообщения с его ответом.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let text = info.payload().downcast_ref::<String>().map(String::as_str).unwrap_or("");
+        // коды «конвейер закрыт»: 32 — Linux, 109 и 232 — Windows; остальное (диск полон) — обычная ошибка
+        let closed = if cfg!(windows) { &["(os error 109)", "(os error 232)"][..] } else { &["(os error 32)"][..] };
+        if text.starts_with("failed printing to std") && closed.iter().any(|c| text.contains(c)) {
+            std::process::exit(141);
+        }
+        default_hook(info);
+    }));
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut json = args.iter().any(|a| a == "--json");
     let result = commands::split_globals(args).and_then(|(g, rest)| {
-        let json = g.json;
-        commands::run(g, rest).map_err(|e| (e, json)).map_err(|(e, json)| {
-            if json {
-                print::json(&serde_json::json!({ "error": e.message, "code": e.code }));
-            }
-            e
-        })
+        json = g.json;
+        commands::run(g, rest)
     });
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
+            if json {
+                print::json(&serde_json::json!({ "error": e.message, "code": e.code }));
+            }
             eprintln!("ошибка: {}", e.message);
             ExitCode::from(e.code.clamp(1, 255) as u8)
         }

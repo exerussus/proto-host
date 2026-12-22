@@ -195,6 +195,7 @@ name = "deck-core"
 version = "1.0.0-alpha.3"
 dependencies = [
  "efc-core",
+ "libc",
  "protohost-contracts",
  "serde",
  "serde_json",

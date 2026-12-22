@@ -10,7 +10,7 @@ use protohost_contracts::ErrorResponse;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::io::Write;
-use std::path::Path;
+use std::path::PathBuf;
 
 pub struct Api {
     transport: Transport,
@@ -24,11 +24,16 @@ impl Api {
         }
         let target = HttpTarget::parse(&profile.url)?;
         let key = protect::unprotect(&profile.key)?;
+        if !key.is_empty() {
+            need_tls(&target)?;
+        }
         Ok(Api { transport: Transport::Http(target), bearer: (!key.is_empty()).then_some(key) })
     }
 
     pub fn https(url: &str, key: &str) -> Result<Api> {
-        Ok(Api { transport: Transport::Http(HttpTarget::parse(url)?), bearer: Some(key.to_string()) })
+        let target = HttpTarget::parse(url)?;
+        need_tls(&target)?;
+        Ok(Api { transport: Transport::Http(target), bearer: Some(key.to_string()) })
     }
 
     #[cfg(unix)]
@@ -75,10 +80,27 @@ impl Api {
         Ok(String::from_utf8_lossy(&bytes).to_string())
     }
 
-    /// Скачать в файл; возвращает размер. Недокачанный файл удаляется.
-    pub fn download(&self, path: &str, file: &Path) -> Result<u64> {
+    /// Скачать в `file`, а без него — под свободным именем `<base>.zip`; возвращает имя и размер.
+    pub fn download_named(&self, path: &str, file: Option<&String>, base: &str) -> Result<(PathBuf, u64)> {
+        let (tmp, size) = self.fetch(path, file.map_or(base, String::as_str))?;
+        let file = match file {
+            Some(f) => Ok(PathBuf::from(f)),
+            // имя занимается в самом конце: прерванная загрузка не должна оставить пустой «бэкап»
+            None => crate::print::free_name(base, "zip"),
+        };
+        match file.and_then(|f| std::fs::rename(&tmp, &f).map(|()| f)) {
+            Ok(f) => Ok((f, size)),
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                Err(e.into())
+            }
+        }
+    }
+
+    /// Скачать во временный файл `<near>.….part`; недокачанный удаляется.
+    fn fetch(&self, path: &str, near: &str) -> Result<(PathBuf, u64)> {
         let mut resp = self.send(Request::new("GET", path))?;
-        let tmp = file.with_extension("part");
+        let tmp = PathBuf::from(format!("{near}.{}.part", deck_core::lock::unique()));
         let result = (|| -> Result<u64> {
             let mut out = std::fs::File::create(&tmp)?;
             let n =
@@ -87,16 +109,21 @@ impl Api {
             Ok(n)
         })();
         match result {
-            Ok(n) => {
-                std::fs::rename(&tmp, file)?;
-                Ok(n)
-            }
+            Ok(n) => Ok((tmp, n)),
             Err(e) => {
                 let _ = std::fs::remove_file(&tmp);
                 Err(e)
             }
         }
     }
+}
+
+/// Ключ — только по шифрованному соединению.
+fn need_tls(t: &HttpTarget) -> Result<()> {
+    if t.tls || t.is_loopback() || std::env::var("PH_ALLOW_HTTP").is_ok_and(|v| v == "1") {
+        return Ok(());
+    }
+    Err(PhError::new(format!("{}: ключ ушёл бы открытым текстом — нужен https:// (или PH_ALLOW_HTTP=1)", t.url())))
 }
 
 /// Значение JSON → тип.

@@ -32,8 +32,9 @@ public static class ProtoKv
             var buffer = new char[KvStore.MaxValueChars + 1];
             int read = await reader.ReadBlockAsync(buffer, 0, buffer.Length);
             if (read > KvStore.MaxValueChars) return Results.Json(new { error = "значение длиннее 64 КБ" }, statusCode: 413);
-            kv.Set(KvStore.PlayerScope(http.PlayerId()), key, new string(buffer, 0, read));
-            return Results.NoContent();
+            return kv.SetLimited(KvStore.PlayerScope(http.PlayerId()), key, new string(buffer, 0, read), KvStore.MaxPlayerBytes)
+                ? Results.NoContent()
+                : Results.Json(new { error = "у игрока больше 1 МБ данных" }, statusCode: 413);
         });
 
         me.MapDelete("/{key}", (string key, HttpContext http, KvStore kv) =>

@@ -1,4 +1,6 @@
+using System.Collections.Concurrent;
 using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Microsoft.Data.Sqlite;
@@ -14,8 +16,18 @@ public sealed partial class TableStore
 {
     public const int MaxTableChars = 8 * 1024 * 1024;
 
+    public const string TooBig = "таблица больше 8 МБ";
+
+    // кириллица как есть, а не \uXXXX: иначе предел таблицы для русского текста был бы вшестеро меньше
+    private static readonly JsonSerializerOptions GridJson = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+
     private readonly ProtoDb _db;
     private readonly SemaphoreSlim _gate = new(1, 1);
+
+    /// <summary>Готовый TSV по имени: читают таблицы все клиенты, а меняются они редко.</summary>
+    private readonly ConcurrentDictionary<string, Lazy<string>> _tsv = new();
+    private const int MaxCached = 32;
+    private const int MaxCachedChars = 1024 * 1024;
 
     public TableStore(ProtoDb db)
     {
@@ -59,6 +71,34 @@ public sealed partial class TableStore
     /// <summary>TSV: прямоугольная сетка, табуляции и переводы строк в ячейках заменены пробелом. Нет таблицы — пусто.</summary>
     public string Tsv(string name)
     {
+        if (_tsv.TryGetValue(name, out Lazy<string>? ready)) return ready.Value;
+        // имена несуществующих таблиц присылает кто угодно — в памяти они не остаются
+        if (!Exists(name)) return string.Empty;
+        if (_tsv.Count >= MaxCached) _tsv.Clear();
+        Lazy<string> entry = _tsv.GetOrAdd(name, n => new Lazy<string>(() => BuildTsv(n)));
+        bool keep = false;
+        try
+        {
+            string text = entry.Value;
+            keep = text.Length <= MaxCachedChars;
+            return text;
+        }
+        finally
+        {
+            // Lazy запоминает и ошибку, а большая таблица осталась бы в памяти навсегда
+            if (!keep) _tsv.TryRemove(new KeyValuePair<string, Lazy<string>>(name, entry));
+        }
+    }
+
+    private bool Exists(string name)
+    {
+        using SqliteConnection c = _db.Open();
+        using SqliteCommand cmd = ProtoDb.Command(c, "SELECT 1 FROM tables WHERE name = $n", ("$n", name));
+        return cmd.ExecuteScalar() is not null;
+    }
+
+    private string BuildTsv(string name)
+    {
         List<List<string>>? grid = Load(name);
         if (grid is null || grid.Count == 0) return string.Empty;
         int width = Width(grid);
@@ -75,25 +115,26 @@ public sealed partial class TableStore
         return sb.ToString();
     }
 
-    /// <summary>Изменить таблицу (нет — создаётся пустая) и сохранить, если изменение не вернуло ошибку.</summary>
+    /// <summary>Изменить таблицу и сохранить, если изменение не вернуло ошибку. Новая таблица создаётся, только если в ней что-то появилось.</summary>
     public async Task<TableResult> EditAsync(string name, Func<List<List<string>>, TableResult> change)
     {
         await _gate.WaitAsync();
         try
         {
-            List<List<string>> grid = Load(name) ?? [];
+            List<List<string>>? existing = Load(name);
+            List<List<string>> grid = existing ?? [];
             TableResult result = change(grid);
-            if (result.Ok) Save(name, grid);
+            if (result.Ok && (existing is not null || grid.Count > 0) && !Save(name, grid)) return TableResult.Fail(TooBig);
             return result;
         }
         finally { _gate.Release(); }
     }
 
-    /// <summary>Заменить таблицу целиком (перенос данных).</summary>
-    public async Task ReplaceAsync(string name, List<List<string>> grid)
+    /// <summary>Заменить таблицу целиком (перенос данных); false — таблица слишком большая, прежняя цела.</summary>
+    public async Task<bool> ReplaceAsync(string name, List<List<string>> grid)
     {
         await _gate.WaitAsync();
-        try { Save(name, grid); }
+        try { return Save(name, grid); }
         finally { _gate.Release(); }
     }
 
@@ -114,15 +155,17 @@ public sealed partial class TableStore
         return width;
     }
 
-    private void Save(string name, List<List<string>> grid)
+    private bool Save(string name, List<List<string>> grid)
     {
-        string json = JsonSerializer.Serialize(grid);
-        if (json.Length > MaxTableChars) throw new InvalidOperationException("таблица больше 8 МБ");
+        string json = JsonSerializer.Serialize(grid, GridJson);
+        if (json.Length > MaxTableChars) return false;
         using SqliteConnection c = _db.Open();
         ProtoDb.Execute(c, """
             INSERT INTO tables (name, grid, updated) VALUES ($n, $g, $t)
             ON CONFLICT (name) DO UPDATE SET grid = excluded.grid, updated = excluded.updated
             """, ("$n", name), ("$g", json), ("$t", DateTimeOffset.UtcNow.ToUnixTimeSeconds()));
+        _tsv.TryRemove(name, out _);
+        return true;
     }
 }
 

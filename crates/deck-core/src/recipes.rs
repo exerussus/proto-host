@@ -91,16 +91,27 @@ pub fn script(
                 }
                 a.insert(0, server.domain.clone());
             }
-            let text = "set -e\ncurl -fsSL https://github.com/${PROTOHOST_REPO:-exerussus/proto-host}/releases/latest/download/install.sh -o /tmp/proto-host-install.sh\nbash /tmp/proto-host-install.sh \"$@\"\n";
+            let text = "set -e\nf=\"$(mktemp)\"\ntrap 'rm -f \"$f\"' EXIT\ncurl -fsSL \"https://github.com/${PROTOHOST_REPO:-exerussus/proto-host}/releases/latest/download/install.sh\" -o \"$f\"\nbash \"$f\" \"$@\"\n";
             Ok((text.to_string(), a))
         }
         other => Err(format!("у рецепта «{other}» не указан скрипт")),
     }
 }
 
-/// Команда сервера для запуска скрипта со stdin; аргументы в одинарных кавычках.
+/// Последняя строка скрипта при передаче: нет её — связь оборвалась, половина скрипта не выполняется.
+const PAYLOAD_END: &str = "# deck-end";
+
+/// Скрипт для передачи через stdin.
+pub fn payload(text: &str) -> Vec<u8> {
+    format!("{}\n{PAYLOAD_END}\n", text.replace("\r\n", "\n")).into_bytes()
+}
+
+/// Команда сервера: принять скрипт со stdin целиком и только потом запустить (программы внутри скрипта не
+/// вычитают его остаток). Аргументы — в одинарных кавычках.
 pub fn remote_command(args: &[String]) -> String {
-    let mut cmd = String::from("bash -s --");
+    let mut cmd = format!(
+        "bash -c 'f=$(mktemp) && cat > \"$f\" && if [ \"$(tail -n 1 \"$f\")\" = \"{PAYLOAD_END}\" ]; then bash \"$f\" \"$@\" </dev/null; else echo \"скрипт пришёл не целиком\" >&2; false; fi; r=$?; rm -f \"$f\"; exit $r' deck"
+    );
     for a in args {
         cmd.push(' ');
         cmd.push_str(&shell_quote(a));
@@ -110,6 +121,15 @@ pub fn remote_command(args: &[String]) -> String {
 
 pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Прошёл ли рецепт по его выводу: `RESULT=error` — нет; стандартный рецепт обязан напечатать RESULT.
+pub fn succeeded(recipe: &Recipe, output: &str) -> bool {
+    match result_value(output, "RESULT").as_deref() {
+        Some("error") => false,
+        Some(_) => true,
+        None => !recipe.script.is_empty(),
+    }
 }
 
 /// `KEY=value` из вывода рецепта (последнее значение).
@@ -132,7 +152,8 @@ mod tests {
         let (_, a) = script(&config, &r, &s, &["other.example.com".into()]).unwrap();
         assert_eq!(a, ["other.example.com"]);
         assert!(script(&config, &r, &Server::default(), &[]).is_err());
-        assert_eq!(remote_command(&["a b".into(), "it's".into()]), "bash -s -- 'a b' 'it'\\''s'");
+        assert!(remote_command(&["a b".into(), "it's".into()]).ends_with(" deck 'a b' 'it'\\''s'"));
+        assert!(succeeded(&r, "RESULT=ok\n") && !succeeded(&r, "RESULT=error\n") && !succeeded(&r, "оборвалось"));
         assert_eq!(result_value("x\nRESULT=ok\n", "RESULT").as_deref(), Some("ok"));
         assert!(BASE.contains("RESULT=ok") && SSH_HARDEN.contains("PasswordAuthentication no"));
     }
