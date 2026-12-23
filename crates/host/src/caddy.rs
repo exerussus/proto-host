@@ -34,6 +34,18 @@ const INNER_TYPES: [(&str, &str); 10] = [
     ("txt", "text/plain; charset=utf-8"),
 ];
 
+/// Сжатые файлы веб-сборок Unity на сайтах. Список короче, чем у модулей: сайт раздаёт и чужие `.gz` — архивы, данные,
+/// которые клиент распаковывает сам, — их браузер получать распакованными не должен.
+const BUILD_FILES: [(&str, &str); 4] = [
+    ("wasm", "application/wasm"),
+    ("js", "application/javascript"),
+    ("data", "application/octet-stream"),
+    ("symbols.json", "application/json"),
+];
+/// Имя целиком из хеша — «Name Files As Hashes» в Unity: `Build/<32 знака>.data.br`, `….loader.js`.
+const HASH_NAME: &str =
+    r"/[0-9a-f]{32}(\.(loader|framework|worker|symbols))?\.(js|json|wasm|data)(\.(br|gz|unityweb))?$";
+
 /// Сайт с портами модулей для его путей.
 #[derive(Debug, Clone)]
 pub struct SiteRoute {
@@ -231,9 +243,23 @@ fn site_routes(c: &HostConfig, site: &SiteRoute) -> Vec<Value> {
         "match": [{ "path_regexp": { "pattern": HASHED }, "not": [{ "path_regexp": { "pattern": NOT_HASHED } }], "file": exists.clone() }],
         "handle": [immutable.clone()]
     }));
+    routes.push(json!({
+        "match": [{ "path_regexp": { "pattern": HASH_NAME }, "file": exists.clone() }],
+        "handle": [immutable.clone()]
+    }));
     let mut patterns = vec!["/_app/immutable/*".to_string()];
     patterns.extend(s.immutable.iter().filter(|p| plain_path(p)).cloned());
-    routes.push(json!({ "match": [{ "path": patterns, "file": exists }], "handle": [immutable] }));
+    routes.push(json!({ "match": [{ "path": patterns, "file": exists.clone() }], "handle": [immutable] }));
+
+    // уже сжатое при сборке: браузер должен знать, чем распаковать и что внутри
+    for (suffix, encoding) in [("br", "br"), ("gz", "gzip")] {
+        for (ext, content_type) in BUILD_FILES {
+            routes.push(json!({
+                "match": [{ "path": [format!("*.{ext}.{suffix}")], "file": exists.clone() }],
+                "handle": [set_headers(encoding, content_type)]
+            }));
+        }
+    }
 
     let mut tries =
         vec!["{http.request.uri.path}", "{http.request.uri.path}/index.html", "{http.request.uri.path}.html"];
@@ -520,6 +546,26 @@ mod tests {
         assert_eq!(set["x-frame-options"][0], "DENY");
         assert!(set.get("X-Frame-Options").is_none(), "заголовок не двоится из-за регистра");
         assert_eq!(set["Service-Worker-Allowed"][0], "/");
+    }
+
+    #[test]
+    fn site_serves_compressed_builds() {
+        let own = site_routes(&cfg(), &site_with(Default::default()));
+        let set = |path: &str| {
+            own.iter().find(|r| r["match"][0]["path"][0] == path).map(|r| {
+                assert!(r["match"][0]["file"].is_object(), "{path}: только для существующего файла");
+                r["handle"][0]["response"]["set"].clone()
+            })
+        };
+        let wasm = set("*.wasm.br").unwrap();
+        assert_eq!(
+            (&wasm["Content-Encoding"][0], &wasm["Content-Type"][0]),
+            (&json!("br"), &json!("application/wasm"))
+        );
+        assert_eq!(set("*.data.gz").unwrap()["Content-Encoding"][0], "gzip");
+        for other in ["*.gz", "*.br", "*.json.gz", "*.txt.gz"] {
+            assert!(set(other).is_none(), "{other}: файл отдаётся как есть");
+        }
     }
 
     #[test]
